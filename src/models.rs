@@ -2,11 +2,30 @@ pub mod constants {
     pub const API_BASE: &str = "https://micup.gg/api/v10";
     pub const GATEWAY_URL: &str = "wss://micup.gg/gateway";
     pub const CDN_BASE: &str = "https://media.micup.gg";
+
+    /// Micup / Fluxer kanal türleri (`ChannelConstants.ChannelTypes`).
+    pub mod channel_type {
+        pub const GUILD_TEXT: u64 = 0;
+        pub const DM: u64 = 1;
+        pub const GUILD_VOICE: u64 = 2;
+        pub const GROUP_DM: u64 = 3;
+        pub const GUILD_CATEGORY: u64 = 4;
+        pub const GUILD_ANNOUNCEMENT: u64 = 5;
+        pub const ANNOUNCEMENT_THREAD: u64 = 10;
+        pub const PUBLIC_THREAD: u64 = 11;
+        pub const PRIVATE_THREAD: u64 = 12;
+        pub const GUILD_FORUM: u64 = 15;
+        pub const GUILD_MEDIA: u64 = 16;
+        pub const GUILD_LINK: u64 = 998;
+        pub const DM_PERSONAL_NOTES: u64 = 999;
+    }
 }
 
 pub mod extra;
 pub use extra::{
-    Attachment, AuditLog, AuditLogEntry, Ban, Emoji, Invite, Message, Reaction, Webhook,
+    ApplicationInfo, Attachment, AuditLog, AuditLogChange, AuditLogEntry, AuditLogOptions, Ban,
+    Emoji, GuildDiscoveryStatus, Invite, Message, MessageReference, Reaction, Sticker, StickerItem,
+    UserProfile, UserProfileData, Webhook,
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -189,7 +208,7 @@ impl User {
     }
 
     pub fn avatar_url(&self) -> String {
-        crate::cdn::avatar_url(self.id.get(), self.avatar.as_deref(), 0)
+        crate::cdn::avatar_url(self.id.get(), self.avatar.as_deref(), self.id.get() % 6)
     }
 
     pub fn banner_url(&self) -> Option<String> {
@@ -205,16 +224,32 @@ pub struct Member {
     pub user: Option<User>,
     #[serde(default)]
     pub nick: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub banner: Option<String>,
+    #[serde(default)]
+    pub bio: Option<String>,
+    #[serde(default)]
+    pub pronouns: Option<String>,
+    #[serde(default)]
+    pub accent_color: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub roles: Vec<Id>,
     #[serde(default)]
     pub joined_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub mute: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub deaf: bool,
     #[serde(default)]
     pub communication_disabled_until: Option<String>,
     #[serde(default)]
-    pub banner: Option<String>,
-    #[serde(default)]
     pub pending: Option<bool>,
+    #[serde(default)]
+    pub profile_flags: Option<u64>,
+    #[serde(default)]
+    pub flags: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -225,16 +260,30 @@ pub struct Role {
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub color: u64,
+    #[serde(default)]
+    pub color_secondary: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub hoist: bool,
+    #[serde(default)]
+    pub hoist_position: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub position: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub permissions: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub managed: bool,
+    #[serde(default)]
+    pub managed_kind: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mentionable: bool,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub unicode_emoji: Option<String>,
+    #[serde(default)]
+    pub icon_emoji_id: Option<Id>,
+    #[serde(default)]
+    pub tags: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -254,20 +303,85 @@ pub struct Channel {
     #[serde(default)]
     pub topic: Option<String>,
     #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<Id>,
+    #[serde(default)]
     pub parent_id: Option<Id>,
     #[serde(default)]
     pub position: Option<i64>,
+    #[serde(default)]
+    pub nsfw: Option<bool>,
+    #[serde(default)]
+    pub nsfw_override: Option<bool>,
+    #[serde(default)]
+    pub bitrate: Option<u64>,
+    #[serde(default)]
+    pub user_limit: Option<u64>,
+    #[serde(default)]
+    pub voice_connection_limit: Option<u64>,
+    #[serde(default)]
+    pub rate_limit_per_user: Option<u64>,
+    #[serde(default)]
+    pub rtc_region: Option<String>,
+    #[serde(default)]
+    pub room_theme: Option<String>,
+    #[serde(default)]
+    pub icon_key: Option<String>,
+    #[serde(default)]
+    pub icon_color: Option<u64>,
+    #[serde(default)]
+    pub rtc_p2p: Option<bool>,
+    #[serde(default)]
+    pub last_message_id: Option<Id>,
+    #[serde(default)]
+    pub last_pin_timestamp: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub permission_overwrites: Vec<crate::permissions::PermissionOverwrite>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub recipients: Vec<User>,
+    #[serde(default)]
+    pub thread_metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub message_count: Option<u64>,
+    #[serde(default)]
+    pub member_count: Option<u64>,
 }
 
 impl Channel {
     pub fn is_text(&self) -> bool {
-        self.kind == 0
+        self.kind == constants::channel_type::GUILD_TEXT
     }
     pub fn is_voice(&self) -> bool {
-        self.kind == 2
+        self.kind == constants::channel_type::GUILD_VOICE
     }
     pub fn is_category(&self) -> bool {
-        self.kind == 4
+        self.kind == constants::channel_type::GUILD_CATEGORY
+    }
+    pub fn is_announcement(&self) -> bool {
+        self.kind == constants::channel_type::GUILD_ANNOUNCEMENT
+    }
+    pub fn is_thread(&self) -> bool {
+        matches!(
+            self.kind,
+            constants::channel_type::ANNOUNCEMENT_THREAD
+                | constants::channel_type::PUBLIC_THREAD
+                | constants::channel_type::PRIVATE_THREAD
+        )
+    }
+    pub fn is_forum(&self) -> bool {
+        self.kind == constants::channel_type::GUILD_FORUM
+    }
+    pub fn is_media(&self) -> bool {
+        self.kind == constants::channel_type::GUILD_MEDIA
+    }
+    pub fn is_link(&self) -> bool {
+        self.kind == constants::channel_type::GUILD_LINK
+    }
+    pub fn is_personal_notes(&self) -> bool {
+        self.kind == constants::channel_type::DM_PERSONAL_NOTES
     }
 }
 
@@ -286,10 +400,42 @@ pub struct Guild {
     pub banner: Option<String>,
     #[serde(default)]
     pub owner_id: Option<Id>,
+    #[serde(default)]
+    pub system_channel_id: Option<Id>,
+    #[serde(default)]
+    pub system_channel_flags: Option<u64>,
+    #[serde(default)]
+    pub rules_channel_id: Option<Id>,
+    #[serde(default)]
+    pub afk_channel_id: Option<Id>,
+    #[serde(default)]
+    pub afk_timeout: Option<u64>,
+    #[serde(default)]
+    pub vanity_url_code: Option<String>,
+    #[serde(default)]
+    pub verification_level: Option<u64>,
+    #[serde(default)]
+    pub mfa_level: Option<u64>,
+    #[serde(default)]
+    pub nsfw_level: Option<u64>,
+    #[serde(default)]
+    pub nsfw: Option<bool>,
+    #[serde(default)]
+    pub explicit_content_filter: Option<u64>,
+    #[serde(default)]
+    pub default_message_notifications: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub roles: Vec<Role>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub emojis: Vec<Emoji>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stickers: Vec<Sticker>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub channels: Vec<Channel>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub members: Vec<Member>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub voice_states: Vec<crate::events::VoiceState>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub features: Vec<String>,
     #[serde(default)]
@@ -297,9 +443,23 @@ pub struct Guild {
     #[serde(default)]
     pub premium_tier: Option<u64>,
     #[serde(default)]
+    pub premium_subscription_count: Option<u64>,
+    #[serde(default)]
     pub premium_progress_bar_enabled: Option<bool>,
     #[serde(default)]
+    pub member_count: Option<u64>,
+    #[serde(default)]
+    pub online_count: Option<u64>,
+    #[serde(default)]
     pub approximate_member_count: Option<u64>,
+    #[serde(default)]
+    pub approximate_presence_count: Option<u64>,
+    #[serde(default)]
+    pub joined_at: Option<String>,
+    #[serde(default)]
+    pub unavailable: Option<bool>,
+    #[serde(default)]
+    pub guild_tag: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
 }
@@ -403,5 +563,23 @@ mod tests {
             serde_json::from_str(r#"{}"#).expect("GatewayBotInfo tolerant deserialize failed");
         assert_eq!(gb.shards, 0);
         assert_eq!(gb.session_start_limit.total, 0);
+    }
+
+    #[test]
+    fn test_user_avatar_modulo_sticker_url_and_channel_constants() {
+        let u: User = serde_json::from_str(r#"{"id":"17","username":"modulo"}"#).unwrap();
+        assert_eq!(17 % 6, 5);
+        assert!(u.avatar_url().ends_with("/embed/avatars/5.png"));
+
+        let s = Sticker {
+            id: Id(5050),
+            name: "dans".to_string(),
+            animated: true,
+            ..Default::default()
+        };
+        assert!(s.url().ends_with("/5050.webp?animated=true"));
+
+        assert_eq!(constants::channel_type::GUILD_LINK, 998);
+        assert_eq!(constants::channel_type::DM_PERSONAL_NOTES, 999);
     }
 }

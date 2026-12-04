@@ -45,28 +45,97 @@ impl Default for GatewayPresence {
 }
 
 /// Ses ve kamera durumu güncellemesi (`Opcode 4`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GatewayVoiceState {
     pub guild_id: Id,
     pub channel_id: Option<Id>,
     pub self_mute: bool,
     pub self_deaf: bool,
     pub self_video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+    #[serde(default)]
+    pub self_stream: bool,
 }
 
+impl GatewayVoiceState {
+    pub fn join(
+        guild_id: u64,
+        channel_id: u64,
+        self_mute: bool,
+        self_deaf: bool,
+        self_video: bool,
+    ) -> Self {
+        Self {
+            guild_id: Id(guild_id),
+            channel_id: Some(Id(channel_id)),
+            self_mute,
+            self_deaf,
+            self_video,
+            connection_id: None,
+            self_stream: false,
+        }
+    }
+
+    pub fn leave(guild_id: u64) -> Self {
+        Self {
+            guild_id: Id(guild_id),
+            channel_id: None,
+            self_mute: false,
+            self_deaf: false,
+            self_video: false,
+            connection_id: None,
+            self_stream: false,
+        }
+    }
+
+    pub fn with_connection_id(mut self, connection_id: impl Into<String>) -> Self {
+        self.connection_id = Some(connection_id.into());
+        self
+    }
+
+    pub fn with_stream(mut self, self_stream: bool) -> Self {
+        self.self_stream = self_stream;
+        self
+    }
+}
+
+/// Çalışma zamanında Gateway'e gönderilebilecek komutlar.
 #[derive(Clone, Debug)]
 pub enum ShardCommand {
     VoiceState(GatewayVoiceState),
+    PresenceUpdate {
+        status: String,
+        activities: Vec<Value>,
+        since: Option<u64>,
+        afk: bool,
+    },
+    RequestGuildMembers {
+        guild_id: Id,
+        query: Option<String>,
+        limit: Option<u32>,
+        presences: bool,
+        user_ids: Vec<Id>,
+        nonce: Option<String>,
+    },
+    Shutdown,
 }
 
-/// Çalışan ağ geçidi bağlantısına dışarıdan komut (ses kanalına katılma, kamera açma vb.) gönderme kolu.
+/// Çalışan ağ geçidi bağlantısına dışarıdan komut (ses kanalına katılma, kamera açma, durum, üye sorgulama vb.) gönderme kolu.
 #[derive(Clone)]
 pub struct ShardSender {
     tx: mpsc::UnboundedSender<ShardCommand>,
 }
 
 impl ShardSender {
-    /// Bir ses kanalına katılır.
+    /// Doğrudan bir `GatewayVoiceState` (`Opcode 4`) gönderir.
+    pub fn send_voice_state(&self, voice_state: GatewayVoiceState) -> Result<(), MicupError> {
+        self.tx
+            .send(ShardCommand::VoiceState(voice_state))
+            .map_err(|e| MicupError::Other(e.to_string()))
+    }
+
+    /// Bir ses kanalına katılır (`connection_id` göndermeden; Micup'ta yeni oturum açar).
     ///
     /// `self_video: true` verilirse Micup'ta botun kamerası açılır.
     pub fn join_voice_channel(
@@ -77,15 +146,30 @@ impl ShardSender {
         self_deaf: bool,
         self_video: bool,
     ) -> Result<(), MicupError> {
-        self.tx
-            .send(ShardCommand::VoiceState(GatewayVoiceState {
-                guild_id: Id(guild_id),
-                channel_id: Some(Id(channel_id)),
-                self_mute,
-                self_deaf,
-                self_video,
-            }))
-            .map_err(|e| MicupError::Other(e.to_string()))
+        self.send_voice_state(GatewayVoiceState::join(
+            guild_id, channel_id, self_mute, self_deaf, self_video,
+        ))
+    }
+
+    /// Mevcut veya belirli `connection_id` ile ses durumunu günceller (`Opcode 4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_voice_with_connection(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        connection_id: Option<&str>,
+        self_mute: bool,
+        self_deaf: bool,
+        self_video: bool,
+        self_stream: bool,
+    ) -> Result<(), MicupError> {
+        let mut state =
+            GatewayVoiceState::join(guild_id, channel_id, self_mute, self_deaf, self_video)
+                .with_stream(self_stream);
+        if let Some(cid) = connection_id {
+            state = state.with_connection_id(cid);
+        }
+        self.send_voice_state(state)
     }
 
     /// Ses kanalında kamera durumunu günceller.
@@ -98,17 +182,99 @@ impl ShardSender {
         self.join_voice_channel(guild_id, channel_id, false, false, enabled)
     }
 
-    /// Ses kanalından ayrılır.
+    /// Ses kanalından ayrılır (`Opcode 4`, `channel_id: null`).
     pub fn leave_voice_channel(&self, guild_id: u64) -> Result<(), MicupError> {
+        self.send_voice_state(GatewayVoiceState::leave(guild_id))
+    }
+
+    /// Belirli bir ses oturumunu (`connection_id`) kapatır.
+    pub fn leave_voice_connection(
+        &self,
+        guild_id: u64,
+        connection_id: Option<&str>,
+    ) -> Result<(), MicupError> {
+        let mut state = GatewayVoiceState::leave(guild_id);
+        if let Some(cid) = connection_id {
+            state = state.with_connection_id(cid);
+        }
+        self.send_voice_state(state)
+    }
+
+    /// Botun durumunu ve aktivitelerini çalışma zamanında günceller (`Opcode 3`).
+    pub fn set_presence(
+        &self,
+        status: impl Into<String>,
+        activities: Vec<Value>,
+        afk: bool,
+    ) -> Result<(), MicupError> {
         self.tx
-            .send(ShardCommand::VoiceState(GatewayVoiceState {
-                guild_id: Id(guild_id),
-                channel_id: None,
-                self_mute: false,
-                self_deaf: false,
-                self_video: false,
-            }))
+            .send(ShardCommand::PresenceUpdate {
+                status: status.into(),
+                activities,
+                since: None,
+                afk,
+            })
             .map_err(|e| MicupError::Other(e.to_string()))
+    }
+
+    /// Özel durum metni ile durumu hızlıca günceller (`Opcode 3`, `type: 4`).
+    pub fn set_custom_presence(
+        &self,
+        status: impl Into<String>,
+        custom_status: Option<&str>,
+    ) -> Result<(), MicupError> {
+        let activities = match custom_status {
+            Some(text) if !text.is_empty() => vec![serde_json::json!({
+                "name": "Custom Status",
+                "type": 4,
+                "state": text
+            })],
+            _ => Vec::new(),
+        };
+        self.set_presence(status, activities, false)
+    }
+
+    /// Sunucu üyelerini parça parça talep eder (`Opcode 8: REQUEST_GUILD_MEMBERS`).
+    pub fn request_guild_members(
+        &self,
+        guild_id: u64,
+        query: Option<&str>,
+        limit: Option<u32>,
+        presences: bool,
+        user_ids: Vec<u64>,
+        nonce: Option<String>,
+    ) -> Result<(), MicupError> {
+        self.tx
+            .send(ShardCommand::RequestGuildMembers {
+                guild_id: Id(guild_id),
+                query: query.map(str::to_string),
+                limit,
+                presences,
+                user_ids: user_ids.into_iter().map(Id).collect(),
+                nonce,
+            })
+            .map_err(|e| MicupError::Other(e.to_string()))
+    }
+
+    /// Shard bağlantısını temiz şekilde sonlandırır.
+    pub fn shutdown(&self) -> Result<(), MicupError> {
+        self.tx
+            .send(ShardCommand::Shutdown)
+            .map_err(|e| MicupError::Other(e.to_string()))
+    }
+}
+
+/// WebSocket uç noktasına `?v=10&encoding=json` sorgu parametrelerini güvenli biçimde ekler.
+pub fn normalize_gateway_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.contains('?') {
+        if trimmed.contains("encoding=") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}&v=10&encoding=json")
+        }
+    } else {
+        format!("{trimmed}/?v=10&encoding=json")
     }
 }
 
@@ -116,6 +282,9 @@ pub struct Shard {
     token: String,
     intents: u64,
     presence: GatewayPresence,
+    gateway_url: Option<String>,
+    identify_flags: Option<u64>,
+    shard_info: Option<(u32, u32)>,
     cmd_tx: mpsc::UnboundedSender<ShardCommand>,
     cmd_rx: Arc<Mutex<mpsc::UnboundedReceiver<ShardCommand>>>,
 }
@@ -130,6 +299,9 @@ impl Shard {
                 status: "online".to_string(),
                 custom_status: None,
             },
+            gateway_url: None,
+            identify_flags: None,
+            shard_info: None,
             cmd_tx,
             cmd_rx: Arc::new(Mutex::new(cmd_rx)),
         }
@@ -140,6 +312,24 @@ impl Shard {
         ShardSender {
             tx: self.cmd_tx.clone(),
         }
+    }
+
+    /// Özel Gateway WebSocket URL'si (`GET /gateway/bot` çıktısı gibi) belirler.
+    pub fn with_gateway_url(mut self, url: impl Into<String>) -> Self {
+        self.gateway_url = Some(url.into());
+        self
+    }
+
+    /// Micup `IDENTIFY` paketi `d.flags` bit maskesini ayarlar (`GatewayIdentifyFlags`).
+    pub fn with_identify_flags(mut self, flags: u64) -> Self {
+        self.identify_flags = Some(flags);
+        self
+    }
+
+    /// Sharding bilgisini (`[shard_id, num_shards]`) ayarlar.
+    pub fn with_shard_info(mut self, shard_id: u32, num_shards: u32) -> Self {
+        self.shard_info = Some((shard_id, num_shards.max(1)));
+        self
     }
 
     /// Botun durumunu (online, idle, dnd) ve özel durum metnini ayarlar.
@@ -180,8 +370,11 @@ impl Shard {
         let mut last_seq: Option<u64> = None;
 
         loop {
-            let base_url = resume_gateway_url.as_deref().unwrap_or(GATEWAY_URL);
-            let url = format!("{}/?v=10&encoding=json", base_url);
+            let base_url = resume_gateway_url
+                .as_deref()
+                .or(self.gateway_url.as_deref())
+                .unwrap_or(GATEWAY_URL);
+            let url = normalize_gateway_url(base_url);
             info!(url = %url, "Micup Gateway bağlantısı kuruluyor...");
 
             let ws_stream = match connect_async(&url).await {
@@ -202,24 +395,47 @@ impl Shard {
             let (mut write, mut read) = ws_stream.split();
             let mut heartbeat_interval = Duration::from_millis(41250);
             let mut heartbeat_acked = true;
+            let mut hello_received = false;
 
-            // İlk Hello paketini bekle
-            if let Some(Ok(Message::Text(text))) = read.next().await {
-                if let Ok(payload) = serde_json::from_str::<GatewayPayload>(&text) {
-                    if payload.op == 10 {
-                        if let Some(d) = payload.d {
-                            if let Some(interval) =
-                                d.get("heartbeat_interval").and_then(|v| v.as_u64())
-                            {
-                                heartbeat_interval = Duration::from_millis(interval);
-                                debug!(
-                                    interval_ms = interval,
-                                    "Hello alındı, kalp atışı süresi ayarlandı"
-                                );
+            // Hello (op: 10) gelene kadar kontrol/ping karelerini atla
+            for _ in 0..8 {
+                match read.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(payload) = serde_json::from_str::<GatewayPayload>(&text) {
+                            if payload.op == 10 {
+                                if let Some(d) = payload.d {
+                                    if let Some(interval) =
+                                        d.get("heartbeat_interval").and_then(|v| v.as_u64())
+                                    {
+                                        heartbeat_interval = Duration::from_millis(interval);
+                                        debug!(
+                                            interval_ms = interval,
+                                            "Hello alındı, kalp atışı süresi ayarlandı"
+                                        );
+                                    }
+                                }
+                                hello_received = true;
+                                break;
                             }
                         }
                     }
+                    Some(Ok(Message::Ping(data))) => {
+                        let _ = write.send(Message::Pong(data)).await;
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        if let Some(err) = close_frame_fatal_error(frame.as_ref()) {
+                            return Err(err);
+                        }
+                        break;
+                    }
+                    Some(Err(_)) | None => break,
+                    _ => {}
                 }
+            }
+
+            if !hello_received {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
             }
 
             // Resume veya Identify gönder
@@ -248,23 +464,33 @@ impl Shard {
                     }]);
                 }
 
+                let mut identify_data = serde_json::json!({
+                    "token": self.token,
+                    "intents": self.intents,
+                    "properties": {
+                        "os": std::env::consts::OS,
+                        "browser": "micup-rs",
+                        "device": "micup-rs"
+                    },
+                    "presence": {
+                        "status": self.presence.status,
+                        "since": null,
+                        "activities": activities,
+                        "afk": false
+                    }
+                });
+                if let Some(obj) = identify_data.as_object_mut() {
+                    if let Some(flags) = self.identify_flags {
+                        obj.insert("flags".to_string(), serde_json::json!(flags));
+                    }
+                    if let Some((shard_id, num_shards)) = self.shard_info {
+                        obj.insert("shard".to_string(), serde_json::json!([shard_id, num_shards]));
+                    }
+                }
+
                 let identify = serde_json::json!({
                     "op": 2,
-                    "d": {
-                        "token": self.token,
-                        "intents": self.intents,
-                        "properties": {
-                            "os": std::env::consts::OS,
-                            "browser": "micup-rs",
-                            "device": "micup-rs"
-                        },
-                        "presence": {
-                            "status": self.presence.status,
-                            "since": null,
-                            "activities": activities,
-                            "afk": false
-                        }
-                    }
+                    "d": identify_data
                 });
                 if let Err(e) = write.send(Message::Text(identify.to_string())).await {
                     warn!(error = %e, "Identify gönderilemedi, yeniden bağlanılacak");
@@ -276,6 +502,8 @@ impl Shard {
             ticker.tick().await;
 
             let mut cmd_rx = self.cmd_rx.lock().await;
+            let mut should_shutdown = false;
+            let mut fatal_error: Option<MicupError> = None;
 
             loop {
                 tokio::select! {
@@ -298,15 +526,22 @@ impl Shard {
                         if let Some(cmd) = cmd {
                             match cmd {
                                 ShardCommand::VoiceState(vs) => {
+                                    let mut d = serde_json::json!({
+                                        "guild_id": vs.guild_id.to_string(),
+                                        "channel_id": vs.channel_id.map(|c| c.to_string()),
+                                        "self_mute": vs.self_mute,
+                                        "self_deaf": vs.self_deaf,
+                                        "self_video": vs.self_video,
+                                        "self_stream": vs.self_stream,
+                                    });
+                                    if let Some(cid) = vs.connection_id {
+                                        if let Some(obj) = d.as_object_mut() {
+                                            obj.insert("connection_id".to_string(), Value::String(cid));
+                                        }
+                                    }
                                     let payload = serde_json::json!({
                                         "op": 4,
-                                        "d": {
-                                            "guild_id": vs.guild_id.to_string(),
-                                            "channel_id": vs.channel_id.map(|c| c.to_string()),
-                                            "self_mute": vs.self_mute,
-                                            "self_deaf": vs.self_deaf,
-                                            "self_video": vs.self_video,
-                                        }
+                                        "d": d
                                     });
                                     if let Err(e) = write.send(Message::Text(payload.to_string())).await {
                                         warn!(error = %e, "Ses durumu (VoiceStateUpdate) gönderilemedi");
@@ -318,6 +553,60 @@ impl Shard {
                                             "VoiceStateUpdate (Opcode 4) gönderildi"
                                         );
                                     }
+                                }
+                                ShardCommand::PresenceUpdate { status, activities, since, afk } => {
+                                    let payload = serde_json::json!({
+                                        "op": 3,
+                                        "d": {
+                                            "status": status,
+                                            "since": since,
+                                            "activities": activities,
+                                            "afk": afk,
+                                        }
+                                    });
+                                    if let Err(e) = write.send(Message::Text(payload.to_string())).await {
+                                        warn!(error = %e, "Durum güncellemesi (Opcode 3) gönderilemedi");
+                                    }
+                                }
+                                ShardCommand::RequestGuildMembers { guild_id, query, limit, presences, user_ids, nonce } => {
+                                    let mut d = serde_json::json!({
+                                        "guild_id": guild_id.to_string(),
+                                        "presences": presences,
+                                    });
+                                    if let Some(obj) = d.as_object_mut() {
+                                        if let Some(q) = query {
+                                            obj.insert("query".to_string(), Value::String(q));
+                                        } else if user_ids.is_empty() {
+                                            obj.insert("query".to_string(), Value::String(String::new()));
+                                        }
+                                        if let Some(lim) = limit {
+                                            obj.insert("limit".to_string(), serde_json::json!(lim));
+                                        } else if user_ids.is_empty() {
+                                            obj.insert("limit".to_string(), serde_json::json!(0));
+                                        }
+                                        if !user_ids.is_empty() {
+                                            obj.insert(
+                                                "user_ids".to_string(),
+                                                serde_json::json!(user_ids.into_iter().map(|id| id.to_string()).collect::<Vec<_>>()),
+                                            );
+                                        }
+                                        if let Some(n) = nonce {
+                                            obj.insert("nonce".to_string(), Value::String(n));
+                                        }
+                                    }
+                                    let payload = serde_json::json!({
+                                        "op": 8,
+                                        "d": d
+                                    });
+                                    if let Err(e) = write.send(Message::Text(payload.to_string())).await {
+                                        warn!(error = %e, "Üye listesi isteği (Opcode 8) gönderilemedi");
+                                    }
+                                }
+                                ShardCommand::Shutdown => {
+                                    info!("Shard kapatma komutu alındı, Gateway kapatılıyor");
+                                    let _ = write.send(Message::Close(None)).await;
+                                    should_shutdown = true;
+                                    break;
                                 }
                             }
                         }
@@ -365,11 +654,22 @@ impl Shard {
                                             heartbeat_acked = true;
                                             debug!("Heartbeat ACK alındı");
                                         }
+                                        12 => {
+                                            if let Some(data) = p.d {
+                                                warn!(payload = ?data, "Opcode 12: GATEWAY_ERROR alındı");
+                                                on_event("GATEWAY_ERROR".to_string(), data).await;
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
                             }
                             Some(Ok(Message::Close(frame))) => {
+                                if let Some(err) = close_frame_fatal_error(frame.as_ref()) {
+                                    error!(frame = ?frame, "Ölümcül Gateway kapatma kodu, yeniden bağlanma durduruldu");
+                                    fatal_error = Some(err);
+                                    break;
+                                }
                                 info!(frame = ?frame, "Gateway bağlantısı kapandı, yeniden bağlanılacak");
                                 break;
                             }
@@ -387,7 +687,94 @@ impl Shard {
                 }
             }
 
+            if let Some(err) = fatal_error {
+                return Err(err);
+            }
+            if should_shutdown {
+                return Ok(());
+            }
+
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+    }
+}
+
+fn close_frame_fatal_error(
+    frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame<'_>>,
+) -> Option<MicupError> {
+    let f = frame?;
+    let code: u16 = f.code.into();
+    let reason = f.reason.as_ref();
+    match code {
+        4004 => Some(MicupError::InvalidToken(format!(
+            "Gateway Close 4004 (Authentication Failed): {reason}"
+        ))),
+        4010..=4014 => Some(MicupError::Gateway(format!(
+            "Gateway Close {code}: {reason}"
+        ))),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    #[test]
+    fn test_gateway_voice_state_join_and_leave_serialization() {
+        let join = GatewayVoiceState::join(10, 20, false, true, false);
+        let join_json = serde_json::to_value(&join).unwrap();
+        assert_eq!(join_json["guild_id"], "10");
+        assert_eq!(join_json["channel_id"], "20");
+        assert!(join_json.get("connection_id").is_none());
+
+        let leave = GatewayVoiceState::leave(10).with_connection_id("conn_99");
+        let leave_json = serde_json::to_value(&leave).unwrap();
+        assert!(leave_json["channel_id"].is_null());
+        assert_eq!(leave_json["connection_id"], "conn_99");
+    }
+
+    #[test]
+    fn test_normalize_gateway_url() {
+        assert_eq!(
+            normalize_gateway_url("wss://gateway.micup.gg"),
+            "wss://gateway.micup.gg/?v=10&encoding=json"
+        );
+        assert_eq!(
+            normalize_gateway_url("wss://gateway.micup.gg/?compress=zlib-stream"),
+            "wss://gateway.micup.gg/?compress=zlib-stream&v=10&encoding=json"
+        );
+        assert_eq!(
+            normalize_gateway_url("wss://gateway.micup.gg/?v=10&encoding=json"),
+            "wss://gateway.micup.gg/?v=10&encoding=json"
+        );
+    }
+
+    #[test]
+    fn test_close_frame_fatal_error() {
+        let auth_err = CloseFrame {
+            code: 4004u16.into(),
+            reason: "invalid token".into(),
+        };
+        assert!(matches!(
+            close_frame_fatal_error(Some(&auth_err)),
+            Some(MicupError::InvalidToken(_))
+        ));
+
+        let intent_err = CloseFrame {
+            code: 4014u16.into(),
+            reason: "disallowed intents".into(),
+        };
+        assert!(matches!(
+            close_frame_fatal_error(Some(&intent_err)),
+            Some(MicupError::Gateway(_))
+        ));
+
+        let transient = CloseFrame {
+            code: 4000u16.into(),
+            reason: "unknown".into(),
+        };
+        assert!(close_frame_fatal_error(Some(&transient)).is_none());
     }
 }

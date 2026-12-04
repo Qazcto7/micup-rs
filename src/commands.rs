@@ -1,17 +1,14 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::context::Context;
 use crate::error::MicupError;
+pub use crate::events::BoxFuture;
 use crate::interaction::{CommandInteractionDataOption, Interaction, InteractionType};
 use crate::models::{Id, Message};
-
-/// Asenkron komut işleyicisi dönüş türü (`BoxFuture`).
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Önek (prefix) komut işleyici fonksiyon türü.
 pub type PrefixCommandHandler =
@@ -127,6 +124,8 @@ impl<'de> Deserialize<'de> for CommandOptionType {
 pub struct CommandOptionChoice {
     pub name: String,
     pub value: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub name_localizations: Option<HashMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -135,12 +134,28 @@ pub struct CommandOption {
     pub kind: CommandOptionType,
     pub name: String,
     pub description: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub name_localizations: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub description_localizations: Option<HashMap<String, String>>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub choices: Vec<CommandOptionChoice>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub options: Vec<CommandOption>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub channel_types: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub autocomplete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub min_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub max_value: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub min_length: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub max_length: Option<u32>,
 }
 
 impl CommandOption {
@@ -154,8 +169,16 @@ impl CommandOption {
             name: name.into(),
             description: description.into(),
             required: false,
+            name_localizations: None,
+            description_localizations: None,
             choices: Vec::new(),
             options: Vec::new(),
+            channel_types: Vec::new(),
+            autocomplete: None,
+            min_value: None,
+            max_value: None,
+            min_length: None,
+            max_length: None,
         }
     }
 
@@ -164,11 +187,87 @@ impl CommandOption {
         self
     }
 
+    pub fn name_localization(
+        mut self,
+        locale: impl Into<String>,
+        localized: impl Into<String>,
+    ) -> Self {
+        self.name_localizations
+            .get_or_insert_with(HashMap::new)
+            .insert(locale.into(), localized.into());
+        self
+    }
+
+    pub fn description_localization(
+        mut self,
+        locale: impl Into<String>,
+        localized: impl Into<String>,
+    ) -> Self {
+        self.description_localizations
+            .get_or_insert_with(HashMap::new)
+            .insert(locale.into(), localized.into());
+        self
+    }
+
     pub fn choice(mut self, name: impl Into<String>, value: impl Into<serde_json::Value>) -> Self {
         self.choices.push(CommandOptionChoice {
             name: name.into(),
             value: value.into(),
+            name_localizations: None,
         });
+        self
+    }
+
+    pub fn localized_choice(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<serde_json::Value>,
+        name_localizations: HashMap<String, String>,
+    ) -> Self {
+        self.choices.push(CommandOptionChoice {
+            name: name.into(),
+            value: value.into(),
+            name_localizations: if name_localizations.is_empty() {
+                None
+            } else {
+                Some(name_localizations)
+            },
+        });
+        self
+    }
+
+    pub fn option(mut self, option: CommandOption) -> Self {
+        self.options.push(option);
+        self
+    }
+
+    pub fn channel_types(mut self, types: impl IntoIterator<Item = u64>) -> Self {
+        self.channel_types.extend(types);
+        self
+    }
+
+    pub fn autocomplete(mut self, enabled: bool) -> Self {
+        self.autocomplete = Some(enabled);
+        self
+    }
+
+    pub fn min_value(mut self, min: f64) -> Self {
+        self.min_value = Some(min);
+        self
+    }
+
+    pub fn max_value(mut self, max: f64) -> Self {
+        self.max_value = Some(max);
+        self
+    }
+
+    pub fn min_length(mut self, min: u32) -> Self {
+        self.min_length = Some(min);
+        self
+    }
+
+    pub fn max_length(mut self, max: u32) -> Self {
+        self.max_length = Some(max);
         self
     }
 }
@@ -179,6 +278,10 @@ pub struct CreateCommand {
     pub description: String,
     #[serde(rename = "type", default = "default_command_type")]
     pub kind: CommandType,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub name_localizations: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub description_localizations: Option<HashMap<String, String>>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub options: Vec<CommandOption>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,14 +300,48 @@ impl CreateCommand {
             name: name.into(),
             description: description.into(),
             kind: CommandType::ChatInput,
+            name_localizations: None,
+            description_localizations: None,
             options: Vec::new(),
             default_member_permissions: None,
             dm_permission: None,
         }
     }
 
+    pub fn kind(mut self, kind: CommandType) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn name_localization(
+        mut self,
+        locale: impl Into<String>,
+        localized: impl Into<String>,
+    ) -> Self {
+        self.name_localizations
+            .get_or_insert_with(HashMap::new)
+            .insert(locale.into(), localized.into());
+        self
+    }
+
+    pub fn description_localization(
+        mut self,
+        locale: impl Into<String>,
+        localized: impl Into<String>,
+    ) -> Self {
+        self.description_localizations
+            .get_or_insert_with(HashMap::new)
+            .insert(locale.into(), localized.into());
+        self
+    }
+
     pub fn option(mut self, option: CommandOption) -> Self {
         self.options.push(option);
+        self
+    }
+
+    pub fn default_member_permissions(mut self, permissions_bitfield: impl Into<String>) -> Self {
+        self.default_member_permissions = Some(permissions_bitfield.into());
         self
     }
 
@@ -844,16 +981,8 @@ mod tests {
             id: Id::new(100),
             channel_id: Some(Id::new(200)),
             guild_id: Some(Id::new(300)),
-            author: None,
             content: "!selam micup dünya".to_string(),
-            timestamp: None,
-            edited_timestamp: None,
-            pinned: false,
-            mention_everyone: false,
-            embeds: vec![],
-            attachments: vec![],
-            components: vec![],
-            reactions: vec![],
+            ..Default::default()
         };
 
         let dispatcher = CommandDispatcher::new(registry);
@@ -943,5 +1072,43 @@ mod tests {
             }
             _ => panic!("ModelValidation hatası bekleniyordu"),
         }
+    }
+
+    #[test]
+    fn test_command_option_subcommand_omits_required_and_supports_localizations() {
+        let cmd = CreateCommand::new("muzik", "Müzik çalar")
+            .name_localization("en-US", "music")
+            .description_localization("en-US", "Plays music")
+            .default_member_permissions(crate::permissions::Permissions::micup_all().to_string())
+            .option(
+                CommandOption::new(CommandOptionType::SubCommand, "cal", "Parça başlatır").option(
+                    CommandOption::new(CommandOptionType::String, "sarki", "Şarkı adı")
+                        .required(true)
+                        .autocomplete(true)
+                        .min_length(2)
+                        .max_length(100),
+                ),
+            )
+            .option(
+                CommandOption::new(CommandOptionType::Channel, "kanal", "Ses kanalı")
+                    .channel_types([2]),
+            );
+
+        let val = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(val["name_localizations"]["en-US"], "music");
+        assert!(val["default_member_permissions"].is_string());
+
+        let sub = &val["options"][0];
+        // Alt komutlar z.strictObject gereği `required` anahtarı içermemelidir
+        assert!(
+            sub.get("required").is_none(),
+            "SubCommand `required` alanı üretmemeli: {sub}"
+        );
+        let nested = &sub["options"][0];
+        assert_eq!(nested["required"], true);
+        assert_eq!(nested["autocomplete"], true);
+        assert_eq!(nested["min_length"], 2);
+        assert_eq!(nested["max_length"], 100);
+        assert_eq!(val["options"][1]["channel_types"], serde_json::json!([2]));
     }
 }

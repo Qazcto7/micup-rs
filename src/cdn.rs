@@ -80,6 +80,20 @@ pub fn sticker_url(sticker_id: u64) -> String {
     format!("{CDN_BASE}/stickers/{sticker_id}.png")
 }
 
+/// Çıkartma (Sticker) CDN bağlantısını animasyon seçeneğiyle üretir.
+pub fn sticker_url_with_options(sticker_id: u64, animated: bool) -> String {
+    if animated {
+        format!("{CDN_BASE}/stickers/{sticker_id}.webp?animated=true")
+    } else {
+        sticker_url(sticker_id)
+    }
+}
+
+/// Animasyonlu çıkartma (Sticker) GIF bağlantısı.
+pub fn sticker_gif_url(sticker_id: u64) -> String {
+    format!("{CDN_BASE}/stickers/{sticker_id}.gif")
+}
+
 /// Micup marka görselleri CDN bağlantısı (`branding/{category}/{hash}.png`).
 pub fn branding_url(category: u64, hash: &str) -> String {
     format!("{CDN_BASE}/branding/{category}/{hash}.png")
@@ -281,5 +295,17 @@ mod tests {
             "https://media.micup.gg/attachments/1/2/file.png?ex=invalid_hex"
         ));
         assert!(!is_attachment_url_expired(""));
+    }
+
+    #[test]
+    fn test_sticker_url_variants() {
+        let anim = sticker_url_with_options(4242, true);
+        assert!(anim.ends_with("/4242.webp?animated=true"));
+
+        let stat = sticker_url_with_options(4242, false);
+        assert!(stat.ends_with("/4242.png"));
+
+        let gif = sticker_gif_url(4242);
+        assert!(gif.ends_with("/4242.gif"));
     }
 }

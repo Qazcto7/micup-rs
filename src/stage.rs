@@ -562,8 +562,9 @@ impl LiveKitConnectionParams {
 
 impl From<crate::events::VoiceServerUpdate> for LiveKitConnectionParams {
     fn from(update: crate::events::VoiceServerUpdate) -> Self {
+        let endpoint = update.normalized_wss_endpoint();
         Self {
-            endpoint: update.endpoint,
+            endpoint,
             token: update.token,
             channel_id: Some(update.channel_id),
             guild_id: update.guild_id,
@@ -577,7 +578,7 @@ impl From<crate::events::VoiceServerUpdate> for LiveKitConnectionParams {
 impl From<&crate::events::VoiceServerUpdate> for LiveKitConnectionParams {
     fn from(update: &crate::events::VoiceServerUpdate) -> Self {
         Self {
-            endpoint: update.endpoint.clone(),
+            endpoint: update.normalized_wss_endpoint(),
             token: update.token.clone(),
             channel_id: Some(update.channel_id),
             guild_id: update.guild_id,
@@ -797,14 +798,24 @@ impl StageBoard {
             ));
         }
         if let Some(ref t) = self.title {
-            if t.len() > 60 {
+            if t.chars().count() > 60 {
                 return Err(Error::Stage("Pano başlığı 60 karakteri aşamaz".into()));
             }
         }
         if let Some(ref text) = self.text {
-            if text.len() > 280 {
+            if text.chars().count() > 280 {
                 return Err(Error::Stage("Pano metni 280 karakteri aşamaz".into()));
             }
+            if text.lines().count() > 4 {
+                return Err(Error::Stage("Pano metni en fazla 4 satır olabilir".into()));
+            }
+        }
+        let has_title = self.title.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_text = self.text.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_title && !has_text && self.scores.is_empty() {
+            return Err(Error::Stage(
+                "Pano en az bir başlık, metin veya skor satırı içermelidir".into(),
+            ));
         }
         Ok(())
     }
@@ -1046,6 +1057,20 @@ pub struct VoiceRoomStageResponse {
     pub stage: Option<VoiceRoomStage>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VoiceRoomSeat {
+    #[serde(default)]
+    pub seat: String,
+    #[serde(default)]
+    pub user_id: Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct VoiceRoomSeatsResponse {
+    #[serde(default)]
+    pub seats: Vec<VoiceRoomSeat>,
+}
+
 /// Tek seferlik sahne anları (efektler).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -1060,6 +1085,9 @@ pub enum VoiceRoomEffect {
         #[serde(skip_serializing_if = "Option::is_none")]
         emoji: Option<String>,
     },
+    /// Sahne üzerinde tek seferlik renkli ışık efekti (RGB tamsayı, sunucu 3 sn hız sınırlı).
+    #[serde(rename = "light")]
+    Light { color: u32 },
 }
 
 impl VoiceRoomEffect {
@@ -1071,6 +1099,10 @@ impl VoiceRoomEffect {
         Self::Spotlight {
             user_id: Id(user_id),
         }
+    }
+
+    pub fn light(color: u32) -> Self {
+        Self::Light { color }
     }
 
     pub fn wave() -> Self {
@@ -1364,5 +1396,55 @@ mod tests {
         let invalid_ttl = SetVoiceRoomStage::new().ttl(10);
         // ttl clamp uygulandığından 60 olur
         assert_eq!(invalid_ttl.ttl_seconds, Some(60));
+    }
+
+    #[test]
+    fn test_stage_board_utf8_char_validation_and_effects() {
+        // 48 Türkçe UTF-8 karakter (>60 byte ama <=60 char) başlık ve 240 karakterlik gövde geçerli olmalı
+        let turkish_48: String = "şğüöçıİŞĞÜÖÇ".repeat(4);
+        let turkish_240: String = "şğüöçıİŞĞÜÖÇ".repeat(20);
+        assert_eq!(turkish_48.chars().count(), 48);
+        assert!(turkish_48.len() > 60);
+        assert_eq!(turkish_240.chars().count(), 240);
+        let valid_board = StageBoard::neon().title(&turkish_48).text(&turkish_240);
+        assert!(valid_board.validate().is_ok());
+
+        // 61 karakterlik başlık doğrudan doğrulamada reddedilmeli
+        let mut too_long = StageBoard::sade();
+        too_long.title = Some("a".repeat(61));
+        assert!(too_long.validate().is_err());
+
+        // 4 satırdan fazla gövde doğrudan doğrulamada reddedilmeli
+        let mut five_lines = StageBoard::sade();
+        five_lines.text = Some("1\n2\n3\n4\n5".to_string());
+        assert!(five_lines.validate().is_err());
+
+        // Hiç metin yoksa reddedilmeli
+        assert!(StageBoard::neon().validate().is_err());
+
+        // Light efekti + VoiceRoomSeatsResponse serileştirme
+        let light = VoiceRoomEffect::light(0xFF00AA);
+        let light_json = serde_json::to_value(&light).unwrap();
+        assert_eq!(light_json["type"], "light");
+        assert_eq!(light_json["color"], 0xFF00AA);
+
+        let seats_resp: VoiceRoomSeatsResponse = serde_json::from_value(serde_json::json!({
+            "seats": [{ "seat": "podium_1", "user_id": "42" }]
+        }))
+        .unwrap();
+        assert_eq!(seats_resp.seats.len(), 1);
+        assert_eq!(seats_resp.seats[0].user_id.get(), 42);
+
+        let vsu = crate::events::VoiceServerUpdate {
+            token: "lk_jwt".to_string(),
+            endpoint: "https://lk.micup.gg".to_string(),
+            connection_id: "conn_1".to_string(),
+            channel_id: Id(22),
+            guild_id: Some(Id(11)),
+            ..Default::default()
+        };
+        let params: LiveKitConnectionParams = vsu.into();
+        assert_eq!(params.endpoint, "wss://lk.micup.gg");
+        assert!(params.validate().is_ok());
     }
 }

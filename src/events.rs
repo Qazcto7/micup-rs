@@ -14,9 +14,9 @@ use tracing::{debug, trace, warn};
 
 use crate::context::Context;
 use crate::interaction::Interaction;
-use crate::models::extra::Message;
+use crate::models::extra::{AuditLogEntry, Message, Sticker};
 use crate::models::{Channel, Emoji, Guild, Id, Member, Role, User};
-use crate::stage::{VoiceRoomEffect, VoiceRoomStage};
+use crate::stage::{VoiceRoomEffect, VoiceRoomSeat, VoiceRoomStage};
 
 /// Asenkron olay işleyici dönüş türü (`BoxFuture`).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -43,6 +43,15 @@ pub trait EventHandler: Send + Sync + 'static {
 
     /// Bir mesaj silindiğinde tetiklenir (`MESSAGE_DELETE`).
     fn on_message_delete<'a>(&'a self, _ctx: Context, _del: MessageDelete) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Birden fazla mesaj toplu silindiğinde tetiklenir (`MESSAGE_DELETE_BULK`).
+    fn on_message_delete_bulk<'a>(
+        &'a self,
+        _ctx: Context,
+        _bulk: MessageDeleteBulk,
+    ) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 
@@ -111,6 +120,35 @@ pub trait EventHandler: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// Yeni bir alt başlık (thread) oluşturulduğunda tetiklenir (`THREAD_CREATE`).
+    fn on_thread_create<'a>(&'a self, _ctx: Context, _thread: Channel) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Bir alt başlık (thread) güncellendiğinde tetiklenir (`THREAD_UPDATE`).
+    fn on_thread_update<'a>(&'a self, _ctx: Context, _thread: Channel) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Bir alt başlık (thread) silindiğinde tetiklenir (`THREAD_DELETE`).
+    fn on_thread_delete<'a>(&'a self, _ctx: Context, _thread: Channel) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Kanal webhook'ları güncellendiğinde tetiklenir (`WEBHOOKS_UPDATE`).
+    fn on_webhooks_update<'a>(&'a self, _ctx: Context, _update: WebhooksUpdate) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Üye listesi yığını (`GUILD_MEMBERS_CHUNK`) alındığında tetiklenir.
+    fn on_guild_members_chunk<'a>(
+        &'a self,
+        _ctx: Context,
+        _chunk: GuildMembersChunk,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// Bot yeni bir sunucuya katıldığında veya sunucu verisi yüklendiğinde tetiklenir (`GUILD_CREATE`).
     fn on_guild_create<'a>(&'a self, _ctx: Context, _guild: Guild) -> BoxFuture<'a, ()> {
         Box::pin(async {})
@@ -145,6 +183,92 @@ pub trait EventHandler: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// Sunucuda yeni bir rol oluşturulduğunda tetiklenir (`GUILD_ROLE_CREATE`).
+    fn on_guild_role_create<'a>(&'a self, _ctx: Context, _role: Role) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Sunucuda bir rol güncellendiğinde tetiklenir (`GUILD_ROLE_UPDATE`).
+    fn on_guild_role_update<'a>(&'a self, _ctx: Context, _role: Role) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Sunucudan bir rol silindiğinde tetiklenir (`GUILD_ROLE_DELETE`).
+    fn on_guild_role_delete<'a>(
+        &'a self,
+        _ctx: Context,
+        _guild_id: Id,
+        _role_id: Id,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Sunucuda bir kullanıcı yasaklandığında tetiklenir (`GUILD_BAN_ADD`).
+    fn on_guild_ban_add<'a>(&'a self, _ctx: Context, _ban: GuildBanEvent) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Sunucuda bir kullanıcının yasağı kaldırıldığında tetiklenir (`GUILD_BAN_REMOVE`).
+    fn on_guild_ban_remove<'a>(&'a self, _ctx: Context, _ban: GuildBanEvent) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Sunucuda yeni bir denetim kaydı oluşturulduğunda tetiklenir (`GUILD_AUDIT_LOG_ENTRY_CREATE`).
+    fn on_guild_audit_log_entry_create<'a>(
+        &'a self,
+        _ctx: Context,
+        _entry: AuditLogEntryEvent,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Yeni bir davet oluşturulduğunda tetiklenir (`INVITE_CREATE`).
+    fn on_invite_create<'a>(&'a self, _ctx: Context, _invite: InviteCreateEvent) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Bir davet silindiğinde tetiklenir (`INVITE_DELETE`).
+    fn on_invite_delete<'a>(&'a self, _ctx: Context, _invite: InviteDeleteEvent) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Sunucu emojileri güncellendiğinde tetiklenir (`GUILD_EMOJIS_UPDATE`).
+    fn on_guild_emojis_update<'a>(
+        &'a self,
+        _ctx: Context,
+        _update: GuildEmojisUpdate,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Sunucu çıkartmaları güncellendiğinde tetiklenir (`GUILD_STICKERS_UPDATE`).
+    fn on_guild_stickers_update<'a>(
+        &'a self,
+        _ctx: Context,
+        _update: GuildStickersUpdate,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// 3B ses odası koltukları değiştiğinde tetiklenir (`VOICE_ROOM_SEAT_UPDATE`).
+    fn on_voice_room_seat_update<'a>(
+        &'a self,
+        _ctx: Context,
+        _update: VoiceRoomSeatUpdate,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Gateway hatası (`op: 12`) alındığında tetiklenir.
+    fn on_gateway_error<'a>(&'a self, _ctx: Context, _err: GatewayErrorEvent) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Oturum başarıyla devam ettirildiğinde tetiklenir (`RESUMED`).
+    fn on_resumed<'a>(&'a self, _ctx: Context) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     /// Kullanıcı bilgileri güncellendiğinde tetiklenir (`USER_UPDATE`).
     fn on_user_update<'a>(&'a self, _ctx: Context, _user: User) -> BoxFuture<'a, ()> {
         Box::pin(async {})
@@ -159,6 +283,7 @@ pub trait EventHandler: Send + Sync + 'static {
 /// 3B Oda Sahnesi Güncelleme Olayı (`VOICE_ROOM_STAGE_UPDATE`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct VoiceRoomStageUpdate {
+    #[serde(default)]
     pub channel_id: Id,
     #[serde(default)]
     pub guild_id: Option<Id>,
@@ -176,15 +301,22 @@ pub struct VoiceRoomStageEffectEvent {
 }
 
 /// Bir kullanıcının ses kanalındaki durumu (`VOICE_STATE_UPDATE`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VoiceState {
     #[serde(default)]
     pub guild_id: Option<Id>,
+    #[serde(default)]
     pub channel_id: Option<Id>,
+    #[serde(default)]
     pub user_id: Id,
     #[serde(default)]
+    pub connection_id: Option<String>,
+    #[serde(default)]
     pub member: Option<Member>,
+    #[serde(default)]
     pub session_id: String,
+    #[serde(default)]
+    pub soundboard_epoch: Option<u64>,
     #[serde(default)]
     pub deaf: bool,
     #[serde(default)]
@@ -196,7 +328,13 @@ pub struct VoiceState {
     #[serde(default)]
     pub self_video: bool,
     #[serde(default)]
+    pub self_stream: bool,
+    #[serde(default)]
     pub suppress: bool,
+    #[serde(default)]
+    pub p2p: Option<bool>,
+    #[serde(default)]
+    pub e2ee_capable: Option<bool>,
 }
 
 impl VoiceState {
@@ -260,16 +398,24 @@ pub struct GuildMemberRemove {
 ///
 /// Bot ses kanalına katıldığında Micup bu olayla LiveKit sunucu adresini (`endpoint`)
 /// ve bağlantı anahtarını (`token`) bota iletir.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VoiceServerUpdate {
+    #[serde(default)]
     pub token: String,
+    #[serde(default)]
     pub endpoint: String,
+    #[serde(default)]
     pub connection_id: String,
+    #[serde(default)]
     pub channel_id: Id,
     #[serde(default)]
     pub guild_id: Option<Id>,
     #[serde(default)]
     pub e2ee_key: Option<String>,
+    #[serde(default)]
+    pub p2p: Option<bool>,
+    #[serde(default)]
+    pub ice_servers: Option<Vec<Value>>,
 }
 
 impl VoiceServerUpdate {
@@ -278,10 +424,157 @@ impl VoiceServerUpdate {
         &self.endpoint
     }
 
+    /// HTTP/HTTPS tabanlı Micup uç noktasını LiveKit WebSocket (`wss://` / `ws://`) URL'sine normalleştirir.
+    pub fn normalized_wss_endpoint(&self) -> String {
+        let trimmed = self.endpoint.trim();
+        if let Some(rest) = trimmed.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
+            trimmed.to_string()
+        } else if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("wss://{trimmed}")
+        }
+    }
+
     /// LiveKit bağlantı anahtarını (JWT token) döndürür.
     pub fn token(&self) -> &str {
         &self.token
     }
+}
+
+/// Toplu mesaj silme olayı (`MESSAGE_DELETE_BULK`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MessageDeleteBulk {
+    #[serde(default)]
+    pub ids: Vec<Id>,
+    #[serde(default)]
+    pub channel_id: Id,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+}
+
+/// Yasaklama / yasak kaldırma olayı (`GUILD_BAN_ADD` / `GUILD_BAN_REMOVE`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GuildBanEvent {
+    #[serde(default)]
+    pub guild_id: Id,
+    #[serde(default)]
+    pub user: User,
+}
+
+/// Denetim kaydı oluşturma olayı (`GUILD_AUDIT_LOG_ENTRY_CREATE`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AuditLogEntryEvent {
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(flatten)]
+    pub entry: AuditLogEntry,
+}
+
+/// Davet oluşturma olayı (`INVITE_CREATE`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InviteCreateEvent {
+    #[serde(default)]
+    pub channel_id: Id,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub inviter: Option<User>,
+    #[serde(default)]
+    pub max_age: Option<u64>,
+    #[serde(default)]
+    pub max_uses: Option<u64>,
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default)]
+    pub uses: Option<u64>,
+}
+
+/// Davet silme olayı (`INVITE_DELETE`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InviteDeleteEvent {
+    #[serde(default)]
+    pub channel_id: Id,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub code: String,
+}
+
+/// Sunucu emojileri güncelleme olayı (`GUILD_EMOJIS_UPDATE`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GuildEmojisUpdate {
+    #[serde(default)]
+    pub guild_id: Id,
+    #[serde(default)]
+    pub emojis: Vec<Emoji>,
+}
+
+/// Sunucu çıkartmaları güncelleme olayı (`GUILD_STICKERS_UPDATE`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GuildStickersUpdate {
+    #[serde(default)]
+    pub guild_id: Id,
+    #[serde(default)]
+    pub stickers: Vec<Sticker>,
+}
+
+/// Kanal webhook güncelleme olayı (`WEBHOOKS_UPDATE`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WebhooksUpdate {
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub channel_id: Id,
+}
+
+/// 3B ses odası koltuk güncellemesi (`VOICE_ROOM_SEAT_UPDATE`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceRoomSeatUpdate {
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub channel_id: Id,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub seats: Vec<VoiceRoomSeat>,
+}
+
+/// Üye listesi yığını (`GUILD_MEMBERS_CHUNK`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GuildMembersChunk {
+    #[serde(default)]
+    pub guild_id: Id,
+    #[serde(default)]
+    pub members: Vec<Member>,
+    #[serde(default)]
+    pub chunk_index: u32,
+    #[serde(default)]
+    pub chunk_count: u32,
+    #[serde(default)]
+    pub nonce: Option<String>,
+}
+
+/// Micup Gateway hatası (`Opcode 12: GATEWAY_ERROR`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GatewayErrorEvent {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub channel_id: Option<Id>,
+    #[serde(default)]
+    pub connection_id: Option<String>,
 }
 
 /// Ağ geçidi bağlantısı kurulduğunda gelen `READY` paketi.
@@ -304,6 +597,7 @@ pub enum Event {
     MessageCreate(Message),
     MessageUpdate(Message),
     MessageDelete(MessageDelete),
+    MessageDeleteBulk(MessageDeleteBulk),
     MessageReactionAdd(MessageReactionAdd),
     MessageReactionRemove(MessageReactionRemove),
     InteractionCreate(Interaction),
@@ -313,17 +607,32 @@ pub enum Event {
     GuildMemberAdd(Member),
     GuildMemberUpdate(Member),
     GuildMemberRemove(GuildMemberRemove),
+    GuildMembersChunk(GuildMembersChunk),
     GuildRoleCreate(Role),
     GuildRoleUpdate(Role),
     GuildRoleDelete {
         guild_id: Id,
         role_id: Id,
     },
+    GuildBanAdd(GuildBanEvent),
+    GuildBanRemove(GuildBanEvent),
+    GuildAuditLogEntryCreate(AuditLogEntryEvent),
+    InviteCreate(InviteCreateEvent),
+    InviteDelete(InviteDeleteEvent),
+    GuildEmojisUpdate(GuildEmojisUpdate),
+    GuildStickersUpdate(GuildStickersUpdate),
+    WebhooksUpdate(WebhooksUpdate),
     ChannelCreate(Channel),
     ChannelUpdate(Channel),
     ChannelDelete(Channel),
+    ThreadCreate(Channel),
+    ThreadUpdate(Channel),
+    ThreadDelete(Channel),
     VoiceStateUpdate(VoiceState),
     VoiceServerUpdate(VoiceServerUpdate),
+    VoiceRoomStageUpdate(VoiceRoomStageUpdate),
+    VoiceRoomSeatUpdate(VoiceRoomSeatUpdate),
+    GatewayError(GatewayErrorEvent),
     UserUpdate(User),
     /// Henüz özel olarak türleştirilmemiş veya platforma özgü diğer olaylar.
     Unknown {
@@ -341,6 +650,7 @@ impl Event {
             Event::MessageCreate(_) => "MESSAGE_CREATE",
             Event::MessageUpdate(_) => "MESSAGE_UPDATE",
             Event::MessageDelete(_) => "MESSAGE_DELETE",
+            Event::MessageDeleteBulk(_) => "MESSAGE_DELETE_BULK",
             Event::MessageReactionAdd(_) => "MESSAGE_REACTION_ADD",
             Event::MessageReactionRemove(_) => "MESSAGE_REACTION_REMOVE",
             Event::InteractionCreate(_) => "INTERACTION_CREATE",
@@ -350,14 +660,29 @@ impl Event {
             Event::GuildMemberAdd(_) => "GUILD_MEMBER_ADD",
             Event::GuildMemberUpdate(_) => "GUILD_MEMBER_UPDATE",
             Event::GuildMemberRemove(_) => "GUILD_MEMBER_REMOVE",
+            Event::GuildMembersChunk(_) => "GUILD_MEMBERS_CHUNK",
             Event::GuildRoleCreate(_) => "GUILD_ROLE_CREATE",
             Event::GuildRoleUpdate(_) => "GUILD_ROLE_UPDATE",
             Event::GuildRoleDelete { .. } => "GUILD_ROLE_DELETE",
+            Event::GuildBanAdd(_) => "GUILD_BAN_ADD",
+            Event::GuildBanRemove(_) => "GUILD_BAN_REMOVE",
+            Event::GuildAuditLogEntryCreate(_) => "GUILD_AUDIT_LOG_ENTRY_CREATE",
+            Event::InviteCreate(_) => "INVITE_CREATE",
+            Event::InviteDelete(_) => "INVITE_DELETE",
+            Event::GuildEmojisUpdate(_) => "GUILD_EMOJIS_UPDATE",
+            Event::GuildStickersUpdate(_) => "GUILD_STICKERS_UPDATE",
+            Event::WebhooksUpdate(_) => "WEBHOOKS_UPDATE",
             Event::ChannelCreate(_) => "CHANNEL_CREATE",
             Event::ChannelUpdate(_) => "CHANNEL_UPDATE",
             Event::ChannelDelete(_) => "CHANNEL_DELETE",
+            Event::ThreadCreate(_) => "THREAD_CREATE",
+            Event::ThreadUpdate(_) => "THREAD_UPDATE",
+            Event::ThreadDelete(_) => "THREAD_DELETE",
             Event::VoiceStateUpdate(_) => "VOICE_STATE_UPDATE",
             Event::VoiceServerUpdate(_) => "VOICE_SERVER_UPDATE",
+            Event::VoiceRoomStageUpdate(_) => "VOICE_ROOM_STAGE_UPDATE",
+            Event::VoiceRoomSeatUpdate(_) => "VOICE_ROOM_SEAT_UPDATE",
+            Event::GatewayError(_) => "GATEWAY_ERROR",
             Event::UserUpdate(_) => "USER_UPDATE",
             Event::Unknown { name, .. } => name.as_str(),
         }
@@ -504,7 +829,8 @@ impl Event {
             }
             "GUILD_CREATE" => {
                 debug!("GUILD_CREATE olayı ayrıştırılıyor");
-                serde_json::from_value::<Guild>(data.clone())
+                let normalized = normalize_guild_payload(data.clone());
+                serde_json::from_value::<Guild>(normalized)
                     .map(|guild| {
                         trace!(guild_id = %guild.id, guild_name = %guild.name, "GUILD_CREATE başarıyla ayrıştırıldı");
                         Event::GuildCreate(guild)
@@ -519,7 +845,8 @@ impl Event {
             }
             "GUILD_UPDATE" => {
                 debug!("GUILD_UPDATE olayı ayrıştırılıyor");
-                serde_json::from_value::<Guild>(data.clone())
+                let normalized = normalize_guild_payload(data.clone());
+                serde_json::from_value::<Guild>(normalized)
                     .map(|guild| {
                         trace!(guild_id = %guild.id, guild_name = %guild.name, "GUILD_UPDATE başarıyla ayrıştırıldı");
                         Event::GuildUpdate(guild)
@@ -597,7 +924,8 @@ impl Event {
             }
             "GUILD_ROLE_CREATE" => {
                 debug!("GUILD_ROLE_CREATE olayı ayrıştırılıyor");
-                serde_json::from_value::<Role>(data.clone())
+                let role_val = data.get("role").unwrap_or(&data);
+                serde_json::from_value::<Role>(role_val.clone())
                     .map(|role| {
                         trace!(role_id = %role.id, role_name = %role.name, "GUILD_ROLE_CREATE başarıyla ayrıştırıldı");
                         Event::GuildRoleCreate(role)
@@ -612,7 +940,8 @@ impl Event {
             }
             "GUILD_ROLE_UPDATE" => {
                 debug!("GUILD_ROLE_UPDATE olayı ayrıştırılıyor");
-                serde_json::from_value::<Role>(data.clone())
+                let role_val = data.get("role").unwrap_or(&data);
+                serde_json::from_value::<Role>(role_val.clone())
                     .map(|role| {
                         trace!(role_id = %role.id, role_name = %role.name, "GUILD_ROLE_UPDATE başarıyla ayrıştırıldı");
                         Event::GuildRoleUpdate(role)
@@ -625,6 +954,106 @@ impl Event {
                         }
                     })
             }
+            "GUILD_ROLE_DELETE" => {
+                debug!("GUILD_ROLE_DELETE olayı ayrıştırılıyor");
+                #[derive(Deserialize)]
+                struct Payload {
+                    guild_id: Id,
+                    role_id: Id,
+                }
+                serde_json::from_value::<Payload>(data.clone())
+                    .map(|p| Event::GuildRoleDelete {
+                        guild_id: p.guild_id,
+                        role_id: p.role_id,
+                    })
+                    .unwrap_or_else(|err| {
+                        warn!(error = %err, "GUILD_ROLE_DELETE JSON ayrıştırma hatası");
+                        Event::Unknown {
+                            name: name.to_string(),
+                            data,
+                        }
+                    })
+            }
+            "MESSAGE_DELETE_BULK" => serde_json::from_value::<MessageDeleteBulk>(data.clone())
+                .map(Event::MessageDeleteBulk)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "GUILD_BAN_ADD" => serde_json::from_value::<GuildBanEvent>(data.clone())
+                .map(Event::GuildBanAdd)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "GUILD_BAN_REMOVE" => serde_json::from_value::<GuildBanEvent>(data.clone())
+                .map(Event::GuildBanRemove)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "GUILD_AUDIT_LOG_ENTRY_CREATE" => {
+                serde_json::from_value::<AuditLogEntryEvent>(data.clone())
+                    .map(Event::GuildAuditLogEntryCreate)
+                    .unwrap_or_else(|_| Event::Unknown {
+                        name: name.to_string(),
+                        data,
+                    })
+            }
+            "INVITE_CREATE" => serde_json::from_value::<InviteCreateEvent>(data.clone())
+                .map(Event::InviteCreate)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "INVITE_DELETE" => serde_json::from_value::<InviteDeleteEvent>(data.clone())
+                .map(Event::InviteDelete)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "GUILD_EMOJIS_UPDATE" => serde_json::from_value::<GuildEmojisUpdate>(data.clone())
+                .map(Event::GuildEmojisUpdate)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "GUILD_STICKERS_UPDATE" => serde_json::from_value::<GuildStickersUpdate>(data.clone())
+                .map(Event::GuildStickersUpdate)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "WEBHOOKS_UPDATE" => serde_json::from_value::<WebhooksUpdate>(data.clone())
+                .map(Event::WebhooksUpdate)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "GUILD_MEMBERS_CHUNK" => serde_json::from_value::<GuildMembersChunk>(data.clone())
+                .map(Event::GuildMembersChunk)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "THREAD_CREATE" => serde_json::from_value::<Channel>(data.clone())
+                .map(Event::ThreadCreate)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "THREAD_UPDATE" => serde_json::from_value::<Channel>(data.clone())
+                .map(Event::ThreadUpdate)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "THREAD_DELETE" => serde_json::from_value::<Channel>(data.clone())
+                .map(Event::ThreadDelete)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
             "CHANNEL_CREATE" => {
                 debug!("CHANNEL_CREATE olayı ayrıştırılıyor");
                 serde_json::from_value::<Channel>(data.clone())
@@ -710,8 +1139,25 @@ impl Event {
                         }
                     })
             }
-            "VOICE_ROOM_STAGE_UPDATE"
-            | "STAGE_INSTANCE_CREATE"
+            "VOICE_ROOM_STAGE_UPDATE" => serde_json::from_value::<VoiceRoomStageUpdate>(data.clone())
+                .map(Event::VoiceRoomStageUpdate)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "VOICE_ROOM_SEAT_UPDATE" => serde_json::from_value::<VoiceRoomSeatUpdate>(data.clone())
+                .map(Event::VoiceRoomSeatUpdate)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "GATEWAY_ERROR" => serde_json::from_value::<GatewayErrorEvent>(data.clone())
+                .map(Event::GatewayError)
+                .unwrap_or_else(|_| Event::Unknown {
+                    name: name.to_string(),
+                    data,
+                }),
+            "STAGE_INSTANCE_CREATE"
             | "STAGE_INSTANCE_UPDATE"
             | "STAGE_INSTANCE_DELETE" => {
                 debug!(event = %name, "3B Oda Sahnesi (Voice Room Stage) olayı alındı");
@@ -747,6 +1193,19 @@ impl Event {
     }
 }
 
+/// Fluxer `GUILD_CREATE` / `GUILD_UPDATE` paketlerinde `properties` alt nesnesindeki alanları
+/// (eğer üst düzeyde yoksa) üst seviyeye kopyalar.
+fn normalize_guild_payload(mut data: Value) -> Value {
+    if let Some(obj) = data.as_object_mut() {
+        if let Some(props) = obj.get("properties").and_then(|v| v.as_object()).cloned() {
+            for (k, v) in props {
+                obj.entry(k).or_insert(v);
+            }
+        }
+    }
+    data
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,14 +1216,19 @@ mod tests {
             guild_id: Some(Id(12345)),
             channel_id: Some(Id(67890)),
             user_id: Id(11111),
+            connection_id: Some("conn_abc".to_string()),
             member: None,
             session_id: "sess_voice".to_string(),
+            soundboard_epoch: None,
             deaf: false,
             mute: false,
             self_deaf: true,
             self_mute: false,
             self_video: true,
+            self_stream: false,
             suppress: false,
+            p2p: None,
+            e2ee_capable: None,
         };
 
         assert!(vs.is_video_enabled());
@@ -781,6 +1245,8 @@ mod tests {
             channel_id: Id(9999),
             guild_id: Some(Id(8888)),
             e2ee_key: None,
+            p2p: None,
+            ice_servers: None,
         };
 
         assert_eq!(vsu.endpoint(), "wss://livekit.micup.gg");
@@ -830,5 +1296,154 @@ mod tests {
     fn test_event_handler_trait_default_implementations() {
         let handler = CustomTestHandler;
         let _ = &handler;
+    }
+
+    #[test]
+    fn test_event_parse_guild_roles_audit_log_and_gateway_error() {
+        // GUILD_ROLE_CREATE / UPDATE Micup'tan { guild_id, role: { ... } } yapısında gelir
+        let role_create_ev = Event::parse(
+            "GUILD_ROLE_CREATE",
+            serde_json::json!({
+                "guild_id": "111",
+                "role": {
+                    "id": "222",
+                    "name": "Moderatör",
+                    "color": 16711680,
+                    "permissions": "8"
+                }
+            }),
+        );
+        match role_create_ev {
+            Event::GuildRoleCreate(role) => {
+                assert_eq!(role.id.get(), 222);
+                assert_eq!(role.name, "Moderatör");
+            }
+            other => panic!("GuildRoleCreate bekleniyordu: {:?}", other),
+        }
+
+        let role_del_ev = Event::parse(
+            "GUILD_ROLE_DELETE",
+            serde_json::json!({
+                "guild_id": "111",
+                "role_id": "222"
+            }),
+        );
+        match role_del_ev {
+            Event::GuildRoleDelete { guild_id, role_id } => {
+                assert_eq!(guild_id.get(), 111);
+                assert_eq!(role_id.get(), 222);
+            }
+            other => panic!("GuildRoleDelete bekleniyordu: {:?}", other),
+        }
+
+        let audit_ev = Event::parse(
+            "GUILD_AUDIT_LOG_ENTRY_CREATE",
+            serde_json::json!({
+                "id": "900",
+                "guild_id": "111",
+                "action_type": 22,
+                "user_id": "10",
+                "target_id": "20",
+                "reason": "Kural ihlali"
+            }),
+        );
+        match audit_ev {
+            Event::GuildAuditLogEntryCreate(entry) => {
+                assert_eq!(entry.entry.id.get(), 900);
+                assert_eq!(entry.guild_id.map(|g| g.get()), Some(111));
+                assert_eq!(entry.entry.action_type, 22);
+                assert_eq!(entry.entry.reason.as_deref(), Some("Kural ihlali"));
+            }
+            other => panic!("GuildAuditLogEntryCreate bekleniyordu: {:?}", other),
+        }
+
+        let err_ev = Event::parse(
+            "GATEWAY_ERROR",
+            serde_json::json!({
+                "code": "VOICE_CHANNEL_FULL",
+                "message": "Kanal dolu",
+                "guild_id": "111",
+                "channel_id": "333"
+            }),
+        );
+        match err_ev {
+            Event::GatewayError(err) => {
+                assert_eq!(err.code, "VOICE_CHANNEL_FULL");
+                assert_eq!(err.guild_id.map(|g| g.get()), Some(111));
+                assert_eq!(err.channel_id.map(|c| c.get()), Some(333));
+            }
+            other => panic!("GatewayError bekleniyordu: {:?}", other),
+        }
+
+        let seat_ev = Event::parse(
+            "VOICE_ROOM_SEAT_UPDATE",
+            serde_json::json!({
+                "guild_id": "111",
+                "channel_id": "333",
+                "seq": 4,
+                "seats": [{ "seat": "podium_1", "user_id": "555" }]
+            }),
+        );
+        match seat_ev {
+            Event::VoiceRoomSeatUpdate(s) => {
+                assert_eq!(s.seq, 4);
+                assert_eq!(s.seats.len(), 1);
+                assert_eq!(s.seats[0].seat, "podium_1");
+            }
+            other => panic!("VoiceRoomSeatUpdate bekleniyordu: {:?}", other),
+        }
+
+        let bulk_ev = Event::parse(
+            "MESSAGE_DELETE_BULK",
+            serde_json::json!({
+                "ids": ["1", "2"],
+                "channel_id": "444",
+                "guild_id": "111"
+            }),
+        );
+        match bulk_ev {
+            Event::MessageDeleteBulk(b) => {
+                assert_eq!(b.ids.len(), 2);
+                assert_eq!(b.channel_id.get(), 444);
+            }
+            other => panic!("MessageDeleteBulk bekleniyordu: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_guild_create_properties_normalization_and_wss_endpoint() {
+        let guild_ev = Event::parse(
+            "GUILD_CREATE",
+            serde_json::json!({
+                "id": "700",
+                "properties": {
+                    "name": "Micup Topluluğu",
+                    "owner_id": "42",
+                    "preferred_locale": "tr-TR"
+                },
+                "member_count": 15
+            }),
+        );
+        match guild_ev {
+            Event::GuildCreate(g) => {
+                assert_eq!(g.id.get(), 700);
+                assert_eq!(g.name, "Micup Topluluğu");
+                assert_eq!(g.owner_id.map(|id| id.get()), Some(42));
+                assert_eq!(g.preferred_locale.as_deref(), Some("tr-TR"));
+            }
+            other => panic!("GuildCreate bekleniyordu: {:?}", other),
+        }
+
+        let vsu = VoiceServerUpdate {
+            endpoint: "https://sfu.micup.gg".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(vsu.normalized_wss_endpoint(), "wss://sfu.micup.gg");
+
+        let vsu_local = VoiceServerUpdate {
+            endpoint: "http://127.0.0.1:7880".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(vsu_local.normalized_wss_endpoint(), "ws://127.0.0.1:7880");
     }
 }

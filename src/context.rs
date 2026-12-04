@@ -9,15 +9,20 @@ use crate::client::Client;
 use crate::components::Component;
 use crate::embed::Embed;
 use crate::error::MicupError;
+use crate::events::{GatewayErrorEvent, ReadyEvent, VoiceServerUpdate, VoiceState};
 use crate::gateway::ShardSender;
 use crate::interaction::{Interaction, InteractionResponse, InteractionResponseMessage};
 use crate::models::Message;
 use crate::stage::{SetVoiceRoomStage, StageBoard, VoiceRoomEffect, VoiceRoomStage};
+#[cfg(feature = "voice")]
+use crate::voice::{VoiceConnection, VoiceJoinOptions};
+use crate::voice::VoiceManager;
 
 #[derive(Clone)]
 pub struct Context {
     pub client: Arc<Client>,
     pub shard_sender: Option<ShardSender>,
+    pub voice_manager: Option<Arc<VoiceManager>>,
 }
 
 impl Context {
@@ -25,12 +30,42 @@ impl Context {
         Self {
             client,
             shard_sender: None,
+            voice_manager: None,
         }
     }
 
     pub fn with_shard_sender(mut self, sender: ShardSender) -> Self {
         self.shard_sender = Some(sender);
         self
+    }
+
+    pub fn with_voice_manager(mut self, voice_manager: Arc<VoiceManager>) -> Self {
+        self.voice_manager = Some(voice_manager);
+        self
+    }
+
+    pub(crate) fn notify_voice_ready(&self, ready: &ReadyEvent) {
+        if let Some(ref vm) = self.voice_manager {
+            vm.handle_ready(ready);
+        }
+    }
+
+    pub(crate) fn notify_voice_state(&self, vs: &VoiceState) {
+        if let Some(ref vm) = self.voice_manager {
+            vm.handle_voice_state(vs);
+        }
+    }
+
+    pub(crate) fn notify_voice_server(&self, vsu: &VoiceServerUpdate) {
+        if let Some(ref vm) = self.voice_manager {
+            vm.handle_voice_server(vsu);
+        }
+    }
+
+    pub(crate) fn notify_voice_gateway_error(&self, err: &GatewayErrorEvent) {
+        if let Some(ref vm) = self.voice_manager {
+            vm.handle_gateway_error(err);
+        }
     }
 
     // =========================================================================
@@ -378,6 +413,60 @@ impl Context {
                 "Shard bağlantısı bulunamadı".to_string(),
             ))
         }
+    }
+
+    /// Gateway `Opcode 3` üzerinden botun çevrimiçi durumunu ve özel durumunu günceller.
+    pub fn set_presence(
+        &self,
+        status: impl Into<String>,
+        custom_status: Option<&str>,
+    ) -> Result<(), MicupError> {
+        if let Some(ref sender) = self.shard_sender {
+            sender.set_custom_presence(status, custom_status)
+        } else {
+            Err(MicupError::Gateway(
+                "Shard bağlantısı bulunamadı".to_string(),
+            ))
+        }
+    }
+
+    /// Bağlı `VoiceManager` örneğini döndürür.
+    pub fn voice(&self) -> Result<&Arc<VoiceManager>, MicupError> {
+        self.voice_manager.as_ref().ok_or_else(|| {
+            MicupError::Voice("Bu Context üzerinde VoiceManager yapılandırılmamış".to_string())
+        })
+    }
+
+    /// Ses kanalına katılır, Gateway `VOICE_SERVER_UPDATE` yanıtını bekler ve LiveKit odasına bağlanır.
+    #[cfg(feature = "voice")]
+    pub async fn voice_connect(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        options: VoiceJoinOptions,
+    ) -> Result<Arc<VoiceConnection>, MicupError> {
+        self.voice()?.join_channel(guild_id, channel_id, options).await
+    }
+
+    /// Müzik botu varsayılanlarıyla (`self_deaf = true`, `headroom = 0.58`) LiveKit odasına bağlanır.
+    #[cfg(feature = "voice")]
+    pub async fn voice_connect_music(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+    ) -> Result<Arc<VoiceConnection>, MicupError> {
+        self.voice_connect(guild_id, channel_id, VoiceJoinOptions::music())
+            .await
+    }
+
+    /// Aktif LiveKit ses bağlantısından ve ses kanalından temiz şekilde ayrılır.
+    #[cfg(feature = "voice")]
+    pub async fn voice_disconnect(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+    ) -> Result<(), MicupError> {
+        self.voice()?.leave_channel(guild_id, channel_id).await
     }
 
     // =========================================================================

@@ -32,6 +32,7 @@ pub mod model {
 }
 pub mod permissions;
 pub mod stage;
+pub mod voice;
 
 pub use bot::{Bot, BoxFuture, EventHandler};
 pub use client::Client;
@@ -43,25 +44,33 @@ pub use context::Context;
 pub use embed::{Embed, EmbedField};
 pub use error::MicupError;
 pub use events::{
-    Event, GuildMemberRemove, MessageDelete, MessageReactionAdd, MessageReactionRemove, ReadyEvent,
-    VoiceServerUpdate, VoiceState,
+    AuditLogEntryEvent, Event, GatewayErrorEvent, GuildBanEvent, GuildEmojisUpdate,
+    GuildMemberRemove, GuildMembersChunk, GuildStickersUpdate, InviteCreateEvent, InviteDeleteEvent,
+    MessageDelete, MessageDeleteBulk, MessageReactionAdd, MessageReactionRemove, ReadyEvent,
+    VoiceRoomSeatUpdate, VoiceRoomStageUpdate, VoiceServerUpdate, VoiceState, WebhooksUpdate,
 };
-pub use gateway::{GatewayPayload, GatewayPresence, Shard, ShardSender};
-pub use intents::Intents;
+pub use gateway::{GatewayPayload, GatewayPresence, GatewayVoiceState, Shard, ShardSender};
+pub use intents::{GatewayIdentifyFlags, Intents};
 pub use interaction::{
     CommandInteractionDataOption, Interaction, InteractionData, InteractionResponse,
     InteractionResponseData, InteractionResponseMessage, InteractionResponseType, InteractionType,
     ModalResponseData,
 };
 pub use models::{
-    Attachment, AuditLog, AuditLogEntry, Ban, Channel, Emoji, FluxerDiscovery, GatewayBotInfo,
-    Guild, Id, Invite, Member, Message, Reaction, Role, User, Webhook,
+    ApplicationInfo, Attachment, AuditLog, AuditLogChange, AuditLogEntry, AuditLogOptions, Ban,
+    Channel, Emoji, FluxerDiscovery, GatewayBotInfo, Guild, GuildDiscoveryStatus, Id, Invite,
+    Member, Message, MessageReference, Reaction, Role, Sticker, StickerItem, User, UserProfile,
+    Webhook,
 };
-pub use permissions::Permissions;
+pub use permissions::{PermissionOverwrite, Permissions};
 pub use stage::{
     BoardStyle, ScoreboardEntry, SetVoiceRoomStage, StageBoard, StageHost, StageTv, StageVideo,
-    VoiceRoomEffect, VoiceRoomStage, VoiceRoomStageResponse,
+    VoiceRoomEffect, VoiceRoomSeat, VoiceRoomSeatsResponse, VoiceRoomStage,
+    VoiceRoomStageResponse,
 };
+#[cfg(feature = "voice")]
+pub use voice::VoiceConnection;
+pub use voice::{FfmpegPlayOptions, PlaybackHandle, VoiceJoinOptions, VoiceManager, VoiceSessionKey};
 
 pub mod prelude {
     pub use crate::bot::{Bot, BoxFuture, EventHandler};
@@ -77,24 +86,31 @@ pub mod prelude {
     pub use crate::embed::Embed;
     pub use crate::error::MicupError;
     pub use crate::events::{
-        Event, GuildMemberRemove, MessageDelete, MessageReactionAdd, MessageReactionRemove,
-        ReadyEvent, VoiceServerUpdate, VoiceState,
+        AuditLogEntryEvent, Event, GatewayErrorEvent, GuildBanEvent, GuildEmojisUpdate,
+        GuildMemberRemove, GuildMembersChunk, GuildStickersUpdate, InviteCreateEvent,
+        InviteDeleteEvent, MessageDelete, MessageDeleteBulk, MessageReactionAdd,
+        MessageReactionRemove, ReadyEvent, VoiceRoomSeatUpdate, VoiceRoomStageUpdate,
+        VoiceServerUpdate, VoiceState, WebhooksUpdate,
     };
-    pub use crate::gateway::{GatewayPresence, Shard, ShardSender};
-    pub use crate::intents::Intents;
+    pub use crate::gateway::{GatewayPresence, GatewayVoiceState, Shard, ShardSender};
+    pub use crate::intents::{GatewayIdentifyFlags, Intents};
     pub use crate::interaction::{
         CommandInteractionDataOption, Interaction, InteractionData, InteractionResponse,
         InteractionResponseMessage, InteractionResponseType, InteractionType,
     };
     pub use crate::models::{
-        Attachment, AuditLog, AuditLogEntry, Ban, Channel, Emoji, FluxerDiscovery, GatewayBotInfo,
-        Guild, Id, Invite, Member, Message, Reaction, Role, User, Webhook,
+        ApplicationInfo, Attachment, AuditLog, AuditLogEntry, Ban, Channel, Emoji, FluxerDiscovery,
+        GatewayBotInfo, Guild, GuildDiscoveryStatus, Id, Invite, Member, Message, Reaction, Role,
+        Sticker, User, UserProfile, Webhook,
     };
-    pub use crate::permissions::Permissions;
+    pub use crate::permissions::{PermissionOverwrite, Permissions};
     pub use crate::stage::{
         BoardStyle, ScoreboardEntry, SetVoiceRoomStage, StageBoard, StageHost, StageTv, StageVideo,
-        VoiceRoomEffect, VoiceRoomStage,
+        VoiceRoomEffect, VoiceRoomSeat, VoiceRoomSeatsResponse, VoiceRoomStage,
     };
+    #[cfg(feature = "voice")]
+    pub use crate::voice::VoiceConnection;
+    pub use crate::voice::{FfmpegPlayOptions, PlaybackHandle, VoiceJoinOptions, VoiceManager};
     pub use crate::{action_row, button, embed, select_menu};
 }
 

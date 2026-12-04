@@ -121,47 +121,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
    - `Opcode 7 (Reconnect)` ve `Opcode 9 (Invalid Session)` akıllı kurtarma.
    - Tür güvenli Gateway Olay Ayrıştırması (`shard.run_typed` & `Event` enum): `MessageCreate`, `InteractionCreate`, `VoiceStateUpdate`, `VoiceServerUpdate` vb.
 
-4. **Ses ve Kamera Desteği (LiveKit & Opcode 4):**
-   - Botun ses kanalına bağlanması ve kamerasını açması (`self_video: true`).
-   - `ctx.join_voice(...)`, `ctx.set_camera(...)`, `ctx.leave_voice(...)` kısayolları.
-   - `Event::VoiceServerUpdate` ile Micup'tan LiveKit erişim adresi (`endpoint`) ve belirtecinin (`token`) otomatik alınması.
+4. **Tam Ses, LiveKit WebRTC ve Müzik Yayını Desteği (`voice.rs` & Opcode 4):**
+   - Botun ses kanalına bağlanması, kamerasını açması (`self_video: true`) ve **LiveKit WebRTC** odasına gerçek zamanlı 48 kHz stereo ses yayınlaması (`NativeAudioSource` + `LocalAudioTrack`).
+   - `ctx.voice_connect(...)`, `ctx.voice_connect_music(...)`, `ctx.voice_disconnect(...)`, `conn.play_ffmpeg(...)` (pause/resume/stop/seek/ses seviyesi) ve `conn.play_pcm_reader(...)` ile çoklu ses oturumu (`connection_id`) yönetimi.
+   - `VOICE_STATE_UPDATE`, `VOICE_SERVER_UPDATE` (JWT `video.room` korelasyonu + `https://` -> `wss://` normalleştirmesi) ve `GATEWAY_ERROR` (`op 12`) otomatik eşleştirme.
+   - Ayrıca bkz: [examples/voice_music_bot.rs](examples/voice_music_bot.rs).
 
 5. **Otomatik Hız Sınırı Koruması (429 Rate-Limit Retry):**
    - API'den `429 Too Many Requests` yanıtı alındığında `Retry-After` süresi kadar asenkron bekleyip isteği otomatik olarak baştan dener (`with_max_retries`).
 
 6. **Doğru Medya CDN ve İmzalı Ek Dosya Kontrolü (`cdn.rs`):** 
    - Standart kütüphaneler kırık `cdn.discordapp.com` linkleri üretir.
-   - `micup-rs`, avatar, banner, sunucu ikonu, çıkartma ve emojileri doğrudan `https://media.micup.gg` üzerinden sağlar.
-   - 6 varsayılan Micup avatarı (`0-5.png`) ve özel avatar formatları (`.png`, `.gif`).
+   - `micup-rs`, avatar, banner, sunucu ikonu, çıkartma (`.webp` / `?animated=true` / `.gif`) ve emojileri doğrudan `https://media.micup.gg` üzerinden sağlar.
+   - 6 varsayılan Micup avatarı (`id % 6` -> `0-5.png`) ve özel avatar formatları (`.png`, `.gif`).
    - İmzalı ek dosya bağlantılarının 24 saatlik geçerliliğini denetleyen `is_attachment_url_expired`.
 
 7. **Toleranslı Guild ve Model Çözümleme (`models.rs`):**
-   - Micup API'sinde `preferred_locale`, takviye çubuğu veya bazı opsiyonel alanlar `null` döner veya hiç gönderilmez.
+   - Micup API'sinde `preferred_locale`, takviye çubuğu veya bazı opsiyonel alanlar `null` döner veya hiç gönderilmez; `GUILD_CREATE` iç içe `properties` alanı ve `GUILD_ROLE_CREATE/UPDATE` iç içe `role` yükleri otomatik normalize edilir.
    - `micup-rs`, bu alanları otomatik olarak varsayılan değerlere eşler.
 
-8. **Bileşen ve Embed Sanitasyonu:**
-   - Butonlarda `disabled: false` gönderilmesini engelleyerek API `Invalid form body` hatasını önler.
-   - 1024 karakter embed alan sınırını ve boş alanları güvenli biçimde sanitasyon yapar.
-   - Modallar ve Text Input (`ComponentType::TextInput`) bileşenleri tam desteklidir.
+8. **Bileşen, Komut ve Embed Sanitasyonu:**
+   - Butonlarda `disabled: false` gönderilmesini engelleyerek, alt komutlarda (`SubCommand`/`SubCommandGroup`) `required: false` alanını atlayarak API `Invalid form body` / `strictObject` hatalarını önler.
+   - 1024 karakter embed alan sınırını, çoklu byte Türkçe karakter uzunluklarını ve boş alanları güvenli biçimde sanitasyon yapar.
+   - Modallar, Select Menü (`ComponentType::StringSelect`), Otomatik Tamamlama (`on_autocomplete`) ve önek bazlı butonlar (`on_button_prefix`) tam desteklidir.
 
 ---
 
 ## Desteklenen API Uç Noktaları
 
-- **3B Oda Sahnesi:** `get_voice_room_stage()`, `set_voice_room_stage()`, `clear_voice_room_stage()`, `send_voice_room_effect()`
-- **Keşif ve Gateway:** `get_discovery()` (`/.well-known/fluxer`), `get_gateway_bot()` (`/gateway/bot`)
-- **Mesajlar:** `send_message()`, `send_message_with_files()`, `get_message()`, `get_channel_messages()`, `edit_message()`, `delete_message()`, `bulk_delete_messages()`
+- **3B Oda Sahnesi ve Koltuklar:** `get_voice_room_stage()`, `set_voice_room_stage()`, `clear_voice_room_stage()`, `send_voice_room_effect()` (`Confetti`, `Spotlight`, `HostEmote`, `Light`), `get_voice_room_seats()`
+- **Keşif, Uygulama ve Gateway:** `get_discovery()` (`/.well-known/fluxer`), `get_gateway_bot()` (`/gateway/bot`), `get_current_application()`, `get_public_application()`, `get_guild_discovery()`
+- **Mesajlar:** `send_message()`, `send_message_with_files()`, `get_message()`, `get_channel_messages()`, `edit_message()`, `edit_message_payload()`, `delete_message()`, `bulk_delete_messages()`, `bulk_delete_messages_with_reason()`
 - **Webhook'lar:** `execute_webhook()`, `get_channel_webhooks()`, `create_webhook()`, `delete_webhook()`
-- **Kanallar ve Roller:** `get_channel()`, `delete_channel()`, `create_channel_invite()`, `create_role()`, `delete_role()`
-- **Emojiler:** `get_guild_emojis()`, `get_guild_emoji()`, `delete_guild_emoji()`
-- **Tepkiler (Reactions):** `create_reaction()`, `delete_own_reaction()`, `delete_user_reaction()`, `get_reactions()`
-- **Sabitleme (Pins):** `pin_message()`, `unpin_message()`, `get_pinned_messages()`
-- **Kullanıcılar ve Profil:** `current_user()`, `get_user()`, `edit_current_user()`
-- **Sunucular ve Üyeler:** `get_guild()`, `get_guild_channels()`, `get_guild_roles()`, `create_channel()`, `get_member()`, `search_guild_members()`
-- **Moderasyon:** `kick()`, `ban()`, `unban()`, `set_timeout()`, `add_role()`, `remove_role()`
-- **Slash Komutları:** `get_global_commands()`, `set_global_commands()`, `get_guild_commands()`, `set_guild_commands()`
-- **Etkileşim Yanıtları:** `create_interaction_response()`, `create_followup_message()`
-- **Denetim ve Güvenlik:** `get_audit_logs()`, `get_bans()`, `get_guild_invites()`
+- **Kanallar, İzinler, Thread'ler ve Roller:** `get_channel()`, `create_channel_with_options()`, `edit_channel()`, `delete_channel()`, `edit_channel_permissions()`, `delete_channel_permission()`, `create_thread_from_message()`, `create_thread()`, `join_thread()`, `leave_thread()`, `create_channel_invite()`, `create_role()`, `edit_role()`, `edit_role_positions()`, `delete_role()`
+- **Emojiler ve Çıkartmalar (Stickers):** `get_guild_emojis()`, `get_guild_emoji()`, `create_guild_emoji()`, `edit_guild_emoji()`, `delete_guild_emoji()`, `get_guild_stickers()`, `create_guild_sticker()`, `create_guild_sticker_bytes()`, `edit_guild_sticker()`, `delete_guild_sticker()`
+- **Tepkiler ve Sabitleme:** `create_reaction()`, `delete_own_reaction()`, `delete_user_reaction()`, `get_reactions()`, `pin_message()`, `unpin_message()`, `get_pinned_messages()`
+- **Kullanıcılar ve Profil:** `current_user()`, `get_user()`, `get_user_profile()`, `edit_current_user()`, `edit_current_member()`
+- **Sunucular ve Üyeler:** `get_guild()`, `edit_guild()`, `leave_guild()`, `get_guild_channels()`, `get_guild_roles()`, `create_channel()`, `get_member()`, `get_guild_members()`, `search_guild_members()`, `edit_member()`
+- **Moderasyon ve Denetim:** `kick()`, `ban()`, `ban_with_options()`, `unban()`, `get_ban()`, `get_bans()`, `set_timeout()`, `add_role()`, `remove_role()`, `get_audit_logs()`, `get_audit_logs_filtered()`, `get_guild_invites()`, `get_invite()`, `delete_invite()`
+- **Slash Komutları ve Etkileşimler:** `get_global_commands()`, `set_global_commands()`, `create_global_command()`, `edit_global_command()`, `delete_global_command()`, `get_guild_commands()`, `set_guild_commands()`, `create_guild_command()`, `edit_guild_command()`, `delete_guild_command()`, `create_interaction_response()`, `get_original_interaction_response()`, `edit_original_interaction_response()`, `delete_original_interaction_response()`, `create_followup_message()`, `edit_followup_message()`, `delete_followup_message()`
 
 ---
 

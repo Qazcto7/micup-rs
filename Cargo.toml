@@ -10,6 +10,10 @@ readme = "README.md"
 keywords = ["micup", "fluxer", "bot", "discord", "api"]
 categories = ["api-bindings", "asynchronous"]
 
+[features]
+default = ["voice"]
+voice = ["dep:livekit"]
+
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +24,12 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 tracing = "0.1"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+livekit = { version = "0.12.2", default-features = false, features = ["native", "rustls-tls-native-roots"], optional = true }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[example]]
+name = "voice_music_bot"
+required-features = ["voice"]

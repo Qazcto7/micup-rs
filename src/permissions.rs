@@ -8,20 +8,98 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not};
 
-/// Kanal veya kategori üzerinde belirli bir rol ya da üye için izin geçersiz kılma (overwrite) tanımı.
+fn deserialize_u64_snowflake<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct SnowflakeVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SnowflakeVisitor {
+        type Value = u64;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("snowflake tamsayı veya string ID")
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            u64::try_from(v).map_err(serde::de::Error::custom)
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            v.parse::<u64>().map_err(serde::de::Error::custom)
+        }
+    }
+
+    deserializer.deserialize_any(SnowflakeVisitor)
+}
+
+fn serialize_u64_snowflake<S>(id: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&id.to_string())
+}
+
+/// Kanal veya kategori üzerinde belirli bir rol (`type = 0`) ya da üye (`type = 1`) için izin geçersiz kılma (overwrite) tanımı.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PermissionOverwrite {
     /// Hedef rol veya kullanıcı kimliği.
+    #[serde(
+        default,
+        serialize_with = "serialize_u64_snowflake",
+        deserialize_with = "deserialize_u64_snowflake"
+    )]
     pub id: u64,
+    /// Hedef türü (`0` = rol, `1` = üye).
+    #[serde(rename = "type", default)]
+    pub kind: u8,
     /// İzin verilen bitler.
+    #[serde(default)]
     pub allow: Permissions,
     /// Reddedilen bitler.
+    #[serde(default)]
     pub deny: Permissions,
 }
 
 impl PermissionOverwrite {
+    pub const ROLE: u8 = 0;
+    pub const MEMBER: u8 = 1;
+
     pub const fn new(id: u64, allow: Permissions, deny: Permissions) -> Self {
-        Self { id, allow, deny }
+        Self {
+            id,
+            kind: Self::ROLE,
+            allow,
+            deny,
+        }
+    }
+
+    pub const fn role(id: u64, allow: Permissions, deny: Permissions) -> Self {
+        Self {
+            id,
+            kind: Self::ROLE,
+            allow,
+            deny,
+        }
+    }
+
+    pub const fn member(id: u64, allow: Permissions, deny: Permissions) -> Self {
+        Self {
+            id,
+            kind: Self::MEMBER,
+            allow,
+            deny,
+        }
     }
 }
 
@@ -93,6 +171,70 @@ impl Permissions {
     ///
     /// Bu izin TV'de pano/video göstermek ve sunucu NPC karakteri ayarlamak için gereklidir.
     pub const MANAGE_ROOM_STAGE: u64 = 1 << 62;
+
+    /// Micup API'sinin (`ChannelConstants.ALL_PERMISSIONS`) desteklediği tüm geçerli izin bitlerinin bileşimi.
+    pub const MICUP_ALL: u64 = Self::CREATE_INSTANT_INVITE
+        | Self::KICK_MEMBERS
+        | Self::BAN_MEMBERS
+        | Self::ADMINISTRATOR
+        | Self::MANAGE_CHANNELS
+        | Self::MANAGE_GUILD
+        | Self::ADD_REACTIONS
+        | Self::VIEW_AUDIT_LOG
+        | Self::PRIORITY_SPEAKER
+        | Self::STREAM
+        | Self::VIEW_CHANNEL
+        | Self::SEND_MESSAGES
+        | Self::SEND_TTS_MESSAGES
+        | Self::MANAGE_MESSAGES
+        | Self::EMBED_LINKS
+        | Self::ATTACH_FILES
+        | Self::READ_MESSAGE_HISTORY
+        | Self::MENTION_EVERYONE
+        | Self::USE_EXTERNAL_EMOJIS
+        | Self::CONNECT
+        | Self::SPEAK
+        | Self::MUTE_MEMBERS
+        | Self::DEAFEN_MEMBERS
+        | Self::MOVE_MEMBERS
+        | Self::USE_VAD
+        | Self::CHANGE_NICKNAME
+        | Self::MANAGE_NICKNAMES
+        | Self::MANAGE_ROLES
+        | Self::MANAGE_WEBHOOKS
+        | Self::MANAGE_EXPRESSIONS
+        | Self::USE_EXTERNAL_STICKERS
+        | Self::MODERATE_MEMBERS
+        | Self::CREATE_EXPRESSIONS
+        | Self::PIN_MESSAGES
+        | Self::BYPASS_SLOWMODE
+        | Self::UPDATE_RTC_REGION
+        | Self::VIEW_CHANNEL_MEMBERS
+        | Self::MANAGE_ROOM_STAGE;
+
+    pub const fn micup_all() -> Self {
+        Self(Self::MICUP_ALL)
+    }
+
+    pub const fn default_permissions() -> Self {
+        Self(
+            Self::CREATE_INSTANT_INVITE
+                | Self::ADD_REACTIONS
+                | Self::STREAM
+                | Self::VIEW_CHANNEL
+                | Self::SEND_MESSAGES
+                | Self::EMBED_LINKS
+                | Self::ATTACH_FILES
+                | Self::READ_MESSAGE_HISTORY
+                | Self::USE_EXTERNAL_EMOJIS
+                | Self::CONNECT
+                | Self::SPEAK
+                | Self::USE_VAD
+                | Self::CHANGE_NICKNAME
+                | Self::USE_EXTERNAL_STICKERS
+                | Self::VIEW_CHANNEL_MEMBERS,
+        )
+    }
 
     pub const fn new(bits: u64) -> Self {
         Self(bits)
@@ -566,5 +708,55 @@ mod tests {
         assert!(url.contains("client_id=123456789"));
         assert!(url.contains("scope=bot"));
         assert!(url.contains(&format!("permissions={expected_perms}")));
+    }
+
+    #[test]
+    fn test_permission_overwrite_kind_and_snowflake_serde() {
+        let role_ow = PermissionOverwrite::role(
+            12345,
+            Permissions::new(Permissions::SEND_MESSAGES),
+            Permissions::empty(),
+        );
+        assert_eq!(role_ow.kind, PermissionOverwrite::ROLE);
+
+        let member_ow = PermissionOverwrite::member(
+            67890,
+            Permissions::empty(),
+            Permissions::new(Permissions::SPEAK),
+        );
+        assert_eq!(member_ow.kind, PermissionOverwrite::MEMBER);
+
+        let json_val = serde_json::to_value(member_ow).unwrap();
+        assert_eq!(json_val["id"], "67890");
+        assert_eq!(json_val["type"], 1);
+
+        let from_int: PermissionOverwrite = serde_json::from_value(serde_json::json!({
+            "id": 999,
+            "type": 0,
+            "allow": "1024",
+            "deny": 0
+        }))
+        .unwrap();
+        assert_eq!(from_int.id, 999);
+        assert_eq!(from_int.kind, 0);
+        assert!(from_int.allow.contains(Permissions::VIEW_CHANNEL));
+    }
+
+    #[test]
+    fn test_micup_all_and_default_permissions() {
+        let all = Permissions::micup_all();
+        assert!(all.contains(Permissions::ADMINISTRATOR));
+        assert!(all.contains(Permissions::PIN_MESSAGES));
+        assert!(all.contains(Permissions::BYPASS_SLOWMODE));
+        assert!(all.contains(Permissions::UPDATE_RTC_REGION));
+        assert!(all.contains(Permissions::VIEW_CHANNEL_MEMBERS));
+        assert!(all.contains(Permissions::MANAGE_ROOM_STAGE));
+
+        let defaults = Permissions::default_permissions();
+        assert!(defaults.contains(Permissions::VIEW_CHANNEL));
+        assert!(defaults.contains(Permissions::SEND_MESSAGES));
+        assert!(defaults.contains(Permissions::CONNECT));
+        assert!(defaults.contains(Permissions::SPEAK));
+        assert!(!defaults.contains(Permissions::ADMINISTRATOR));
     }
 }

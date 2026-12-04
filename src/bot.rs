@@ -7,41 +7,18 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::client::Client;
 use crate::context::Context;
 use crate::error::MicupError;
 use crate::events::{Event, ReadyEvent, VoiceServerUpdate, VoiceState};
+pub use crate::events::{BoxFuture, EventHandler};
 use crate::gateway::Shard;
 use crate::intents::Intents;
 use crate::interaction::{Interaction, InteractionType};
 use crate::models::Message;
-
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Profesyonel / yapısal botlar için olay dinleyici arayüzü (Event Handler Trait).
-pub trait EventHandler: Send + Sync + 'static {
-    fn on_ready<'a>(&'a self, _ctx: Context, _ready: ReadyEvent) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
-    }
-    fn on_message<'a>(&'a self, _ctx: Context, _msg: Message) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
-    }
-    fn on_interaction<'a>(&'a self, _ctx: Context, _interaction: Interaction) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
-    }
-    fn on_voice_state<'a>(&'a self, _ctx: Context, _voice: VoiceState) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
-    }
-    fn on_voice_server<'a>(&'a self, _ctx: Context, _vsu: VoiceServerUpdate) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
-    }
-    fn on_event<'a>(&'a self, _ctx: Context, _event: Event) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
-    }
-}
+use crate::voice::VoiceManager;
 
 type ReadyHandler = Box<dyn Fn(Context, ReadyEvent) -> BoxFuture<'static, ()> + Send + Sync>;
 type MessageHandler = Box<dyn Fn(Context, Message) -> BoxFuture<'static, ()> + Send + Sync>;
@@ -69,8 +46,15 @@ impl GatewayRunner {
         Bot::validate_token(&token_str)?;
         let client = Arc::new(Client::new(&token_str)?);
         let shard = Shard::new(&token_str, intents).with_presence(presence_status, custom_status);
-        let context = Context::new(Arc::clone(&client)).with_shard_sender(shard.sender());
+        let voice_manager = Arc::new(VoiceManager::new().with_shard_sender(shard.sender()));
+        let context = Context::new(Arc::clone(&client))
+            .with_shard_sender(shard.sender())
+            .with_voice_manager(voice_manager);
         Ok(Self { shard, context })
+    }
+
+    pub(crate) fn from_shard_and_context(shard: Shard, context: Context) -> Self {
+        Self { shard, context }
     }
 
     /// Bağlantının `Context` referansını döndürür.
@@ -113,11 +97,19 @@ pub struct Bot {
     intents: u64,
     presence_status: String,
     custom_status: Option<String>,
+    gateway_url: Option<String>,
+    api_base_url: Option<String>,
+    identify_flags: Option<u64>,
+    intent_fallback: bool,
     ready_handler: Option<ReadyHandler>,
     message_handler: Option<MessageHandler>,
     interaction_handler: Option<InteractionHandler>,
     command_handlers: HashMap<String, InteractionHandler>,
+    autocomplete_handlers: HashMap<String, InteractionHandler>,
     button_handlers: HashMap<String, InteractionHandler>,
+    button_prefix_handlers: Vec<(String, InteractionHandler)>,
+    select_menu_handlers: HashMap<String, InteractionHandler>,
+    modal_handlers: HashMap<String, InteractionHandler>,
     voice_state_handler: Option<VoiceStateHandler>,
     voice_server_handler: Option<VoiceServerHandler>,
     event_handler: Option<EventHandlerFn>,
@@ -132,11 +124,19 @@ impl Bot {
             intents: Intents::default_intents().bits(),
             presence_status: "online".to_string(),
             custom_status: None,
+            gateway_url: None,
+            api_base_url: None,
+            identify_flags: None,
+            intent_fallback: false,
             ready_handler: None,
             message_handler: None,
             interaction_handler: None,
             command_handlers: HashMap::new(),
+            autocomplete_handlers: HashMap::new(),
             button_handlers: HashMap::new(),
+            button_prefix_handlers: Vec::new(),
+            select_menu_handlers: HashMap::new(),
+            modal_handlers: HashMap::new(),
             voice_state_handler: None,
             voice_server_handler: None,
             event_handler: None,
@@ -209,6 +209,30 @@ impl Bot {
         self
     }
 
+    /// Gateway `4014` (Disallowed Intents) hatasında ayrıcalıklı intent'leri kaldırarak otomatik yeniden bağlanmayı açar.
+    pub fn with_intent_fallback(mut self, enabled: bool) -> Self {
+        self.intent_fallback = enabled;
+        self
+    }
+
+    /// Özel Gateway WebSocket URL'si belirler.
+    pub fn with_gateway_url(mut self, url: impl Into<String>) -> Self {
+        self.gateway_url = Some(url.into());
+        self
+    }
+
+    /// Özel REST API temel URL'si belirler (ör. `https://micup.gg/api/v9`).
+    pub fn with_api_base_url(mut self, url: impl Into<String>) -> Self {
+        self.api_base_url = Some(url.into());
+        self
+    }
+
+    /// Gateway `IDENTIFY` `d.flags` bit maskesini ayarlar (`GatewayIdentifyFlags`).
+    pub fn with_identify_flags(mut self, flags: u64) -> Self {
+        self.identify_flags = Some(flags);
+        self
+    }
+
     /// Bot durumunu ve özel durum metnini ayarlar.
     pub fn with_presence(
         mut self,
@@ -278,6 +302,58 @@ impl Bot {
         self
     }
 
+    /// Belirtilen önek (`custom_id` starts_with) ile başlayan bileşen etkileşimlerini yönlendirir.
+    pub fn on_button_prefix<F, Fut>(mut self, prefix: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(Context, Interaction) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.button_prefix_handlers.push((
+            prefix.into(),
+            Box::new(move |ctx, i| Box::pin(handler(ctx, i))),
+        ));
+        self
+    }
+
+    /// Belirtilen Seçim Menüsü (`custom_id`) kullanıldığında çalışacak yönlendirici fonksiyon.
+    pub fn on_select_menu<F, Fut>(mut self, custom_id: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(Context, Interaction) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.select_menu_handlers.insert(
+            custom_id.into(),
+            Box::new(move |ctx, i| Box::pin(handler(ctx, i))),
+        );
+        self
+    }
+
+    /// Belirtilen Modal Form (`custom_id`) gönderildiğinde çalışacak yönlendirici fonksiyon.
+    pub fn on_modal_submit<F, Fut>(mut self, custom_id: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(Context, Interaction) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.modal_handlers.insert(
+            custom_id.into(),
+            Box::new(move |ctx, i| Box::pin(handler(ctx, i))),
+        );
+        self
+    }
+
+    /// Belirtilen Slash komutu için otomatik tamamlama (`Autocomplete`) istendiğinde çalışır.
+    pub fn on_autocomplete<F, Fut>(mut self, command_name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(Context, Interaction) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.autocomplete_handlers.insert(
+            command_name.into(),
+            Box::new(move |ctx, i| Box::pin(handler(ctx, i))),
+        );
+        self
+    }
+
     /// Gelen tüm etkileşimler (Interaction) için genel dinleyici.
     pub fn on_interaction<F, Fut>(mut self, handler: F) -> Self
     where
@@ -324,8 +400,17 @@ impl Bot {
         self
     }
 
-    /// Olayları ilgili trait ve closure dinleyicilerine yönlendirir.
+    /// Olayları dahili ses yöneticisine, trait ve closure dinleyicilerine yönlendirir.
     async fn dispatch_event(state: Arc<Self>, ctx: Context, event: Event) {
+        // 0. Dahili VoiceManager olay senkronizasyonu
+        match &event {
+            Event::Ready(ready) => ctx.notify_voice_ready(ready),
+            Event::VoiceStateUpdate(vs) => ctx.notify_voice_state(vs),
+            Event::VoiceServerUpdate(vsu) => ctx.notify_voice_server(vsu),
+            Event::GatewayError(ge) => ctx.notify_voice_gateway_error(ge),
+            _ => {}
+        }
+
         // 1. Genel trait handler
         if let Some(ref th) = state.trait_handler {
             th.on_event(ctx.clone(), event.clone()).await;
@@ -344,12 +429,42 @@ impl Bot {
                     rh(ctx, ready).await;
                 }
             }
+            Event::Resumed => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_resumed(ctx).await;
+                }
+            }
             Event::MessageCreate(msg) => {
                 if let Some(ref th) = state.trait_handler {
                     th.on_message(ctx.clone(), msg.clone()).await;
                 }
                 if let Some(ref mh) = state.message_handler {
                     mh(ctx, msg).await;
+                }
+            }
+            Event::MessageUpdate(msg) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_message_update(ctx, msg).await;
+                }
+            }
+            Event::MessageDelete(del) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_message_delete(ctx, del).await;
+                }
+            }
+            Event::MessageDeleteBulk(bulk) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_message_delete_bulk(ctx, bulk).await;
+                }
+            }
+            Event::MessageReactionAdd(add) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_reaction_add(ctx, add).await;
+                }
+            }
+            Event::MessageReactionRemove(rem) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_reaction_remove(ctx, rem).await;
                 }
             }
             Event::InteractionCreate(interaction) => {
@@ -359,22 +474,55 @@ impl Bot {
 
                 // Slash komut yönlendirmesi
                 if interaction.kind == InteractionType::ApplicationCommand {
-                    if let Some(ref data) = interaction.data {
-                        if let Some(ref name) = data.name {
-                            if let Some(cmd_fn) = state.command_handlers.get(name) {
-                                cmd_fn(ctx.clone(), interaction.clone()).await;
-                                return;
-                            }
+                    if let Some(name) = interaction.command_name() {
+                        if let Some(cmd_fn) = state.command_handlers.get(name) {
+                            cmd_fn(ctx, interaction).await;
+                            return;
                         }
                     }
                 }
 
-                // Buton tıklama yönlendirmesi
+                // Autocomplete yönlendirmesi
+                if interaction.kind == InteractionType::ApplicationCommandAutocomplete {
+                    if let Some(name) = interaction.command_name() {
+                        if let Some(ac_fn) = state.autocomplete_handlers.get(name) {
+                            ac_fn(ctx, interaction).await;
+                            return;
+                        }
+                    }
+                }
+
+                // Modal gönderimi yönlendirmesi
+                if interaction.kind == InteractionType::ModalSubmit {
+                    if let Some(cid) = interaction.custom_id() {
+                        if let Some(modal_fn) = state.modal_handlers.get(cid) {
+                            modal_fn(ctx, interaction).await;
+                            return;
+                        }
+                    }
+                }
+
+                // Mesaj bileşeni (Buton / Seçim Menüsü) yönlendirmesi
                 if interaction.kind == InteractionType::MessageComponent {
-                    if let Some(ref data) = interaction.data {
-                        if let Some(ref cid) = data.custom_id {
-                            if let Some(btn_fn) = state.button_handlers.get(cid) {
-                                btn_fn(ctx.clone(), interaction.clone()).await;
+                    if let Some(cid) = interaction.custom_id() {
+                        let is_select = interaction
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.component_type)
+                            .is_some_and(|t| matches!(t, 3 | 5 | 6 | 7 | 8));
+                        if is_select {
+                            if let Some(sel_fn) = state.select_menu_handlers.get(cid) {
+                                sel_fn(ctx, interaction).await;
+                                return;
+                            }
+                        }
+                        if let Some(btn_fn) = state.button_handlers.get(cid) {
+                            btn_fn(ctx, interaction).await;
+                            return;
+                        }
+                        for (prefix, handler) in &state.button_prefix_handlers {
+                            if cid.starts_with(prefix) {
+                                handler(ctx, interaction).await;
                                 return;
                             }
                         }
@@ -383,6 +531,126 @@ impl Bot {
 
                 if let Some(ref ih) = state.interaction_handler {
                     ih(ctx, interaction).await;
+                }
+            }
+            Event::GuildCreate(guild) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_create(ctx, guild).await;
+                }
+            }
+            Event::GuildUpdate(guild) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_update(ctx, guild).await;
+                }
+            }
+            Event::GuildDelete(guild_id) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_delete(ctx, guild_id).await;
+                }
+            }
+            Event::GuildMemberAdd(member) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_member_add(ctx, member).await;
+                }
+            }
+            Event::GuildMemberUpdate(member) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_member_update(ctx, member).await;
+                }
+            }
+            Event::GuildMemberRemove(rem) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_member_remove(ctx, rem).await;
+                }
+            }
+            Event::GuildMembersChunk(chunk) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_members_chunk(ctx, chunk).await;
+                }
+            }
+            Event::GuildRoleCreate(role) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_role_create(ctx, role).await;
+                }
+            }
+            Event::GuildRoleUpdate(role) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_role_update(ctx, role).await;
+                }
+            }
+            Event::GuildRoleDelete { guild_id, role_id } => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_role_delete(ctx, guild_id, role_id).await;
+                }
+            }
+            Event::GuildBanAdd(ban) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_ban_add(ctx, ban).await;
+                }
+            }
+            Event::GuildBanRemove(ban) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_ban_remove(ctx, ban).await;
+                }
+            }
+            Event::GuildAuditLogEntryCreate(entry) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_audit_log_entry_create(ctx, entry).await;
+                }
+            }
+            Event::InviteCreate(inv) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_invite_create(ctx, inv).await;
+                }
+            }
+            Event::InviteDelete(inv) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_invite_delete(ctx, inv).await;
+                }
+            }
+            Event::GuildEmojisUpdate(upd) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_emojis_update(ctx, upd).await;
+                }
+            }
+            Event::GuildStickersUpdate(upd) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_guild_stickers_update(ctx, upd).await;
+                }
+            }
+            Event::WebhooksUpdate(upd) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_webhooks_update(ctx, upd).await;
+                }
+            }
+            Event::ChannelCreate(ch) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_channel_create(ctx, ch).await;
+                }
+            }
+            Event::ChannelUpdate(ch) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_channel_update(ctx, ch).await;
+                }
+            }
+            Event::ChannelDelete(ch) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_channel_delete(ctx, ch).await;
+                }
+            }
+            Event::ThreadCreate(ch) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_thread_create(ctx, ch).await;
+                }
+            }
+            Event::ThreadUpdate(ch) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_thread_update(ctx, ch).await;
+                }
+            }
+            Event::ThreadDelete(ch) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_thread_delete(ctx, ch).await;
                 }
             }
             Event::VoiceStateUpdate(voice) => {
@@ -401,21 +669,81 @@ impl Bot {
                     vsh(ctx, vsu).await;
                 }
             }
-            _ => {}
+            Event::VoiceRoomStageUpdate(stage_upd) => {
+                if let Some(ref th) = state.trait_handler {
+                    if let Some(ref stage) = stage_upd.stage {
+                        th.on_stage_update(ctx.clone(), stage.clone()).await;
+                    }
+                    th.on_voice_room_stage(ctx, stage_upd).await;
+                }
+            }
+            Event::VoiceRoomSeatUpdate(seat_upd) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_voice_room_seat_update(ctx, seat_upd).await;
+                }
+            }
+            Event::GatewayError(err) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_gateway_error(ctx, err).await;
+                }
+            }
+            Event::UserUpdate(user) => {
+                if let Some(ref th) = state.trait_handler {
+                    th.on_user_update(ctx, user).await;
+                }
+            }
+            Event::Unknown { .. } => {}
         }
+    }
+
+    fn build_runner(bot: &Self, intents: u64) -> Result<GatewayRunner, MicupError> {
+        let mut client = Client::new(&bot.token)?;
+        if let Some(ref api_base) = bot.api_base_url {
+            client = client.with_base_url(api_base);
+        }
+        let client = Arc::new(client);
+
+        let mut shard = Shard::new(&bot.token, intents)
+            .with_presence(&bot.presence_status, bot.custom_status.as_deref());
+        if let Some(ref gw) = bot.gateway_url {
+            shard = shard.with_gateway_url(gw);
+        }
+        if let Some(flags) = bot.identify_flags {
+            shard = shard.with_identify_flags(flags);
+        }
+
+        let voice_manager = Arc::new(VoiceManager::new().with_shard_sender(shard.sender()));
+        let context = Context::new(Arc::clone(&client))
+            .with_shard_sender(shard.sender())
+            .with_voice_manager(voice_manager);
+        Ok(GatewayRunner::from_shard_and_context(shard, context))
     }
 
     /// Botu başlatır, REST Client ve Gateway bağlantısını kurup GatewayRunner ile Tokio görev döngüsünü yürütür.
     pub async fn run(self) -> Result<(), MicupError> {
         self.validate()?;
-        let runner = GatewayRunner::new(
-            &self.token,
-            self.intents,
-            &self.presence_status,
-            self.custom_status.as_deref(),
-        )?;
+        let initial_intents = self.intents;
+        let fallback_enabled = self.intent_fallback;
         let bot = Arc::new(self);
-        runner.run(bot).await
+
+        let runner = Self::build_runner(&bot, initial_intents)?;
+        match runner.run(Arc::clone(&bot)).await {
+            Err(MicupError::Gateway(msg))
+                if fallback_enabled
+                    && msg.contains("4014")
+                    && Intents::new(initial_intents).has_privileged() =>
+            {
+                let safe_intents = Intents::new(initial_intents).without_privileged().bits();
+                tracing::warn!(
+                    initial_intents,
+                    fallback_intents = safe_intents,
+                    "Gateway 4014 (Disallowed Intents): ayrıcalıklı intent'ler kaldırılarak yeniden bağlanılıyor"
+                );
+                let retry_runner = Self::build_runner(&bot, safe_intents)?;
+                retry_runner.run(bot).await
+            }
+            other => other,
+        }
     }
 
     /// `run` metodunun asenkron eşanlamlısı (alias). Tokio tabanlı Gateway görev döngüsünü koşturur.
@@ -432,6 +760,7 @@ impl Bot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Id;
 
     #[test]
     fn test_bot_from_token_and_builder() {
@@ -506,5 +835,224 @@ mod tests {
         assert!(bot.voice_state_handler.is_some());
         assert!(bot.voice_server_handler.is_some());
         assert!(bot.event_handler.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_extended_handlers_and_trait_dispatch() {
+        use crate::events::GatewayErrorEvent;
+        use crate::interaction::{Interaction, InteractionData, InteractionType};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SpyHandler {
+            role_deleted: Arc<AtomicBool>,
+            gw_errors: Arc<AtomicUsize>,
+        }
+
+        impl EventHandler for SpyHandler {
+            fn on_guild_role_delete(
+                &self,
+                _ctx: Context,
+                guild_id: Id,
+                role_id: Id,
+            ) -> crate::events::BoxFuture<'_, ()> {
+                let flag = Arc::clone(&self.role_deleted);
+                Box::pin(async move {
+                    if guild_id.get() == 10 && role_id.get() == 20 {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                })
+            }
+
+            fn on_gateway_error(
+                &self,
+                _ctx: Context,
+                _err: GatewayErrorEvent,
+            ) -> crate::events::BoxFuture<'_, ()> {
+                let count = Arc::clone(&self.gw_errors);
+                Box::pin(async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+        }
+
+        let role_deleted = Arc::new(AtomicBool::new(false));
+        let gw_errors = Arc::new(AtomicUsize::new(0));
+        let btn_prefix_hit = Arc::new(AtomicBool::new(false));
+        let select_hit = Arc::new(AtomicBool::new(false));
+        let modal_hit = Arc::new(AtomicBool::new(false));
+        let auto_hit = Arc::new(AtomicBool::new(false));
+
+        let btn_flag = Arc::clone(&btn_prefix_hit);
+        let sel_flag = Arc::clone(&select_hit);
+        let mod_flag = Arc::clone(&modal_hit);
+        let auto_flag = Arc::clone(&auto_hit);
+
+        let bot = Arc::new(
+            Bot::from_token("token")
+                .with_intent_fallback(false)
+                .with_gateway_url("wss://gw.micup.gg")
+                .with_api_base_url("https://api.micup.gg")
+                .with_identify_flags(crate::intents::GatewayIdentifyFlags::voice_defaults().bits())
+                .handler(SpyHandler {
+                    role_deleted: Arc::clone(&role_deleted),
+                    gw_errors: Arc::clone(&gw_errors),
+                })
+                .on_button_prefix("ban:", move |_, _| {
+                    let f = Arc::clone(&btn_flag);
+                    async move {
+                        f.store(true, Ordering::SeqCst);
+                    }
+                })
+                .on_select_menu("role_select", move |_, _| {
+                    let f = Arc::clone(&sel_flag);
+                    async move {
+                        f.store(true, Ordering::SeqCst);
+                    }
+                })
+                .on_modal_submit("reason_modal", move |_, _| {
+                    let f = Arc::clone(&mod_flag);
+                    async move {
+                        f.store(true, Ordering::SeqCst);
+                    }
+                })
+                .on_autocomplete("ara", move |_, _| {
+                    let f = Arc::clone(&auto_flag);
+                    async move {
+                        f.store(true, Ordering::SeqCst);
+                    }
+                }),
+        );
+
+        let client = Arc::new(Client::new("token").unwrap());
+        let voice_mgr = Arc::new(crate::voice::VoiceManager::new());
+        let ctx = Context::new(client).with_voice_manager(Arc::clone(&voice_mgr));
+
+        Bot::dispatch_event(
+            Arc::clone(&bot),
+            ctx.clone(),
+            Event::GuildRoleDelete {
+                guild_id: Id(10),
+                role_id: Id(20),
+            },
+        )
+        .await;
+        assert!(role_deleted.load(Ordering::SeqCst));
+
+        // Ready olayı bot kullanıcı kimliğini VoiceManager'a kaydetmeli
+        Bot::dispatch_event(
+            Arc::clone(&bot),
+            ctx.clone(),
+            Event::Ready(crate::events::ReadyEvent {
+                v: 10,
+                user: crate::models::User {
+                    id: Id(700),
+                    username: "micup_bot".to_string(),
+                    ..Default::default()
+                },
+                session_id: "sess_1".to_string(),
+                resume_gateway_url: None,
+                guilds: vec![],
+            }),
+        )
+        .await;
+
+        // VoiceStateUpdate içsel VoiceManager'a aktarılmalı
+        Bot::dispatch_event(
+            Arc::clone(&bot),
+            ctx.clone(),
+            Event::VoiceStateUpdate(crate::events::VoiceState {
+                guild_id: Some(Id(500)),
+                channel_id: Some(Id(600)),
+                user_id: Id(700),
+                connection_id: Some("conn_bot".to_string()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(
+            voice_mgr.known_connection_id(500, 600).as_deref(),
+            Some("conn_bot")
+        );
+
+        Bot::dispatch_event(
+            Arc::clone(&bot),
+            ctx.clone(),
+            Event::GatewayError(GatewayErrorEvent {
+                code: "VOICE_FAILED".to_string(),
+                message: "bağlantı reddedildi".to_string(),
+                guild_id: Some(Id(500)),
+                channel_id: Some(Id(600)),
+                connection_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(gw_errors.load(Ordering::SeqCst), 1);
+
+        // Button prefix
+        Bot::dispatch_event(
+            Arc::clone(&bot),
+            ctx.clone(),
+            Event::InteractionCreate(Interaction {
+                kind: InteractionType::MessageComponent,
+                data: Some(Box::new(InteractionData {
+                    custom_id: Some("ban:12345".to_string()),
+                    component_type: Some(2),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(btn_prefix_hit.load(Ordering::SeqCst));
+
+        // Select menu (component_type = 3)
+        Bot::dispatch_event(
+            Arc::clone(&bot),
+            ctx.clone(),
+            Event::InteractionCreate(Interaction {
+                kind: InteractionType::MessageComponent,
+                data: Some(Box::new(InteractionData {
+                    custom_id: Some("role_select".to_string()),
+                    component_type: Some(3),
+                    values: vec!["99".to_string()],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(select_hit.load(Ordering::SeqCst));
+
+        // Modal submit
+        Bot::dispatch_event(
+            Arc::clone(&bot),
+            ctx.clone(),
+            Event::InteractionCreate(Interaction {
+                kind: InteractionType::ModalSubmit,
+                data: Some(Box::new(InteractionData {
+                    custom_id: Some("reason_modal".to_string()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(modal_hit.load(Ordering::SeqCst));
+
+        // Autocomplete
+        Bot::dispatch_event(
+            Arc::clone(&bot),
+            ctx,
+            Event::InteractionCreate(Interaction {
+                kind: InteractionType::ApplicationCommandAutocomplete,
+                data: Some(Box::new(InteractionData {
+                    name: Some("ara".to_string()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(auto_hit.load(Ordering::SeqCst));
     }
 }
