@@ -802,7 +802,7 @@ impl InteractionResponse {
 
     /// 3 saniyelik etkileşim zaman aşımını aşmak için anında defer eder.
     pub fn defer(ephemeral: bool) -> Self {
-        let flags = if ephemeral { Some(64) } else { None };
+        let flags = Some(if ephemeral { 64 } else { 0 });
         Self {
             kind: InteractionResponseType::DeferredChannelMessageWithSource,
             data: Some(InteractionResponseData::Message(

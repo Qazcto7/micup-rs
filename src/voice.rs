@@ -107,6 +107,10 @@ pub struct VoiceJoinOptions {
     pub track_name: String,
     pub track_source: VoiceTrackSource,
     pub max_bitrate: Option<u64>,
+    /// Opus DTX (`usedtx`): stereo müzikte WebRTC SDP BUNDLE çakışmasını önlemek için varsayılan `false`.
+    pub dtx: bool,
+    /// Opus RED paket yedekliliği (`red`): müzik modunda temiz stereo için varsayılan `false`.
+    pub red: bool,
 }
 
 impl Default for VoiceJoinOptions {
@@ -128,17 +132,21 @@ impl Default for VoiceJoinOptions {
             track_name: "micup-audio".to_string(),
             track_source: VoiceTrackSource::Microphone,
             max_bitrate: Some(128_000),
+            dtx: false,
+            red: true,
         }
     }
 }
 
 impl VoiceJoinOptions {
-    /// Müzik botları için önerilen ayarlar (`self_deaf = true`, `auto_subscribe = false`, `headroom = 0.58`).
+    /// Müzik botları için önerilen ayarlar (`self_deaf = true`, `auto_subscribe = false`, `dtx = false`, `red = false`).
     pub fn music() -> Self {
         Self {
             self_deaf: true,
             auto_subscribe: false,
             track_name: "music".to_string(),
+            dtx: false,
+            red: false,
             ..Self::default()
         }
     }
@@ -179,6 +187,16 @@ impl VoiceJoinOptions {
 
     pub fn queue_size_ms(mut self, ms: u32) -> Self {
         self.queue_size_ms = normalize_queue_size_ms(ms);
+        self
+    }
+
+    pub fn dtx(mut self, enabled: bool) -> Self {
+        self.dtx = enabled;
+        self
+    }
+
+    pub fn red(mut self, enabled: bool) -> Self {
+        self.red = enabled;
         self
     }
 }
@@ -433,6 +451,8 @@ impl VoiceConnection {
             audio_encoding: options
                 .max_bitrate
                 .map(|bitrate| AudioEncoding { max_bitrate: bitrate }),
+            dtx: options.dtx,
+            red: options.red,
             ..Default::default()
         };
 

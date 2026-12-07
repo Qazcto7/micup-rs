@@ -124,6 +124,39 @@ pub struct StickerItem {
     pub format_type: Option<u64>,
 }
 
+/// `tags` gibi alanları hem `["a", "b"]` dizisi, hem `"✨"` / `"a, b"` tek dizesi, hem de `null` olarak ayrıştırır.
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::String(s) => {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                }
+                Value::Null => None,
+                other => Some(other.to_string()),
+            })
+            .collect(),
+        Some(other) => vec![other.to_string()],
+    })
+}
+
 /// Micup sunucu çıkartması (Sticker).
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Sticker {
@@ -133,7 +166,7 @@ pub struct Sticker {
     pub name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub description: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub tags: Vec<String>,
     #[serde(default)]
     pub animated: bool,
@@ -373,4 +406,37 @@ pub struct GuildDiscoveryStatus {
     pub eligible: bool,
     #[serde(default)]
     pub min_member_count: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interaction::InteractionResponse;
+
+    #[test]
+    fn sticker_tags_accepts_string_array_and_null() {
+        let s1: Sticker = serde_json::from_str(r#"{"id":"1","name":"spark","tags":"✨"}"#).unwrap();
+        assert_eq!(s1.tags, vec!["✨"]);
+
+        let s2: Sticker =
+            serde_json::from_str(r#"{"id":"2","name":"multi","tags":"cat, dog, "}"#).unwrap();
+        assert_eq!(s2.tags, vec!["cat", "dog"]);
+
+        let s3: Sticker =
+            serde_json::from_str(r#"{"id":"3","name":"arr","tags":["a","b"]}"#).unwrap();
+        assert_eq!(s3.tags, vec!["a", "b"]);
+
+        let s4: Sticker = serde_json::from_str(r#"{"id":"4","name":"nil","tags":null}"#).unwrap();
+        assert!(s4.tags.is_empty());
+    }
+
+    #[test]
+    fn defer_non_ephemeral_serializes_explicit_zero_flags() {
+        let val = serde_json::to_value(InteractionResponse::defer(false)).unwrap();
+        assert_eq!(val["type"], 5);
+        assert_eq!(val["data"]["flags"], 0);
+
+        let eph = serde_json::to_value(InteractionResponse::defer(true)).unwrap();
+        assert_eq!(eph["data"]["flags"], 64);
+    }
 }
