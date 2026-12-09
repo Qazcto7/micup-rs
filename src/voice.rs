@@ -111,6 +111,9 @@ pub struct VoiceJoinOptions {
     pub dtx: bool,
     /// Opus RED paket yedekliliği (`red`): müzik modunda temiz stereo için varsayılan `false`.
     pub red: bool,
+    /// LiveKit single PeerConnection modu. `livekit 0.12`'de `true` olduğunda `stereo=1` SDP
+    /// munging nedeniyle BUNDLE codec çakışması oluşabildiğinden varsayılan `false` (çift PC) kullanılır.
+    pub single_peer_connection: bool,
 }
 
 impl Default for VoiceJoinOptions {
@@ -134,6 +137,7 @@ impl Default for VoiceJoinOptions {
             max_bitrate: Some(128_000),
             dtx: false,
             red: true,
+            single_peer_connection: false,
         }
     }
 }
@@ -200,6 +204,11 @@ impl VoiceJoinOptions {
         self.red = enabled;
         self
     }
+
+    pub fn single_peer_connection(mut self, enabled: bool) -> Self {
+        self.single_peer_connection = enabled;
+        self
+    }
 }
 
 /// FFmpeg üzerinden ses oynatma seçenekleri.
@@ -218,6 +227,9 @@ pub struct FfmpegPlayOptions {
     /// Yeni akışı başlatmadan önce mevcut `NativeAudioSource` tamponunun akması için beklenecek süre (ms).
     /// Kesintisiz (gapless) parça / loop geçişlerinde son ~150-200 ms sesin kesilmesini önler (varsayılan: 0).
     pub drain_ms_before_replace: u64,
+    /// `true` olduğunda mevcut `NativeAudioSource` tamponunu silmeden (`clear_buffer` çağırmadan)
+    /// yeni akışı önceki parçanın arkasına ekler (doğal parça sonu geçişleri için).
+    pub gapless: bool,
 }
 
 /// `NativeAudioSource` kısıtı gereği tampon süresini 10'un katına yuvarlar.
@@ -440,6 +452,7 @@ impl VoiceConnection {
 
         let mut room_opts = RoomOptions::default();
         room_opts.auto_subscribe = options.auto_subscribe;
+        room_opts.single_peer_connection = options.single_peer_connection;
 
         let (room, events) = Room::connect(&endpoint, update.token(), room_opts)
             .await
@@ -541,6 +554,7 @@ impl VoiceConnection {
 
         let mut room_opts = RoomOptions::default();
         room_opts.auto_subscribe = self.join_options.auto_subscribe;
+        room_opts.single_peer_connection = self.join_options.single_peer_connection;
 
         let (new_room, new_events) = Room::connect(&new_endpoint, update.token(), room_opts)
             .await
@@ -853,7 +867,7 @@ impl VoiceConnection {
         let frame_samples_per_ch = (self.sample_rate / 50).max(1) as usize;
         let chunk_bytes_len = frame_samples_per_ch * channels * 2;
         let mut byte_buf = vec![0u8; chunk_bytes_len];
-        const PREWARM_FRAMES: usize = 15; // 300 ms hazır PCM
+        const PREWARM_FRAMES: usize = 8; // 160 ms hazır PCM (hızlı ön-ısıtma + kesintisiz başlangıç)
         let mut pre_roll = std::collections::VecDeque::with_capacity(PREWARM_FRAMES);
         let mut eof_reached = false;
 
@@ -885,7 +899,7 @@ impl VoiceConnection {
             Ok::<(), MicupError>(())
         };
 
-        match tokio::time::timeout(Duration::from_secs(6), read_fut).await {
+        match tokio::time::timeout(Duration::from_secs(10), read_fut).await {
             Ok(Ok(())) if !pre_roll.is_empty() => Ok(PrewarmedFfmpeg {
                 child,
                 reader,
@@ -959,7 +973,13 @@ impl VoiceConnection {
             }
         }
 
-        self.stop_playback().await;
+        if options.gapless {
+            if let Some(existing) = self.active_playback.lock().await.take() {
+                existing.stop();
+            }
+        } else {
+            self.stop_playback().await;
+        }
 
         let mut cmd = self.build_ffmpeg_command(input, &options);
         let mut child = cmd.spawn().map_err(|e| {
@@ -1333,6 +1353,50 @@ impl VoiceConnection {
             guild_id = self.guild_id,
             channel_id = self.channel_id,
             "Ses bağlantısı sonlandırıldı ve kanaldan ayrılındı"
+        );
+        Ok(())
+    }
+
+    /// Yalnızca yerel FFmpeg/LiveKit oturumunu kapatır; Gateway'e ayrılma paketi (`Opcode 4`) göndermez.
+    /// Sıfır kesintili (zero-downtime) deploy/restart sırasında yeni konteynerin ses bağlantısını düşürmemek için kullanılır.
+    pub async fn detach_local(&self) -> Result<(), MicupError> {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        self.stop_playback().await;
+
+        let active_room = self
+            .migrated_room
+            .lock()
+            .await
+            .as_ref()
+            .map(|(_, r)| Arc::clone(r))
+            .unwrap_or_else(|| Arc::clone(&self.room));
+        if let Some(sid) = self.publication_sid.lock().await.take() {
+            let _ = active_room.local_participant().unpublish_track(&sid).await;
+        }
+        let _ = active_room.close().await;
+        if !Arc::ptr_eq(&active_room, &self.room) {
+            let _ = self.room.close().await;
+        }
+
+        if let Some(task) = self.event_task.lock().await.take() {
+            task.abort();
+        }
+
+        if let Some(ref mgr) = self.manager_state {
+            if let Ok(mut guard) = mgr.lock() {
+                let key = VoiceSessionKey::new(self.guild_id, self.channel_id);
+                guard.connections.remove(&key);
+                guard.known_connections.remove(&key);
+            }
+        }
+
+        info!(
+            guild_id = self.guild_id,
+            channel_id = self.channel_id,
+            "Yerel LiveKit ses oturumu Gateway ayrılması gönderilmeden kapatıldı (devir modu)"
         );
         Ok(())
     }
