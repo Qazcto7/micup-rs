@@ -63,6 +63,8 @@ impl Client {
 
         let http = reqwest::Client::builder()
             .default_headers(headers)
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(60))
             .timeout(Duration::from_secs(15))
             .build()?;
 

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
@@ -402,7 +402,7 @@ impl Shard {
             let url = normalize_gateway_url(base_url);
             info!(url = %url, "Micup Gateway bağlantısı kuruluyor...");
 
-            let ws_stream = match connect_async(&url).await {
+            let ws_stream = match connect_async_with_config(&url, None, true).await {
                 Ok((stream, _)) => {
                     info!("Micup Gateway TCP & TLS el sıkışması başarılı");
                     stream

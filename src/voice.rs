@@ -139,11 +139,12 @@ impl Default for VoiceJoinOptions {
 }
 
 impl VoiceJoinOptions {
-    /// Müzik botları için önerilen ayarlar (`self_deaf = true`, `auto_subscribe = false`, `dtx = false`, `red = false`).
+    /// Müzik botları için önerilen ayarlar (`self_deaf = true`, `auto_subscribe = false`, `queue_size_ms = 1000`, `dtx = false`, `red = false`).
     pub fn music() -> Self {
         Self {
             self_deaf: true,
             auto_subscribe: false,
+            queue_size_ms: 1000,
             track_name: "music".to_string(),
             dtx: false,
             red: false,
@@ -882,7 +883,7 @@ impl VoiceConnection {
 
     async fn spawn_pcm_pump<R>(
         self: &Arc<Self>,
-        mut reader: R,
+        reader: R,
         mut child: Option<tokio::process::Child>,
         stderr: Option<tokio::process::ChildStderr>,
         initial_volume: Option<f32>,
@@ -931,6 +932,7 @@ impl VoiceConnection {
 
         let conn = Arc::clone(self);
         tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, reader);
             let channels = conn.num_channels as usize;
             let frame_samples_per_ch = (conn.sample_rate / 50).max(1) as usize; // 20 ms
             let chunk_bytes_len = frame_samples_per_ch * channels * 2;
@@ -939,17 +941,17 @@ impl VoiceConnection {
             let mut scaled_buf = Vec::with_capacity(frame_samples_per_ch * channels);
             let mut final_res: Result<(), String> = Ok(());
 
-            loop {
-                if stopped.load(Ordering::SeqCst) || conn.is_closed() {
+            // Başlangıç jitter/kesilmelerini önlemek için ilk 5 kareyi (100 ms) önden tamponla
+            const PRE_ROLL_FRAMES: usize = 5;
+            const FADE_IN_FRAMES: usize = 2; // 40 ms yumuşak başlangıç (tıklama/cızırtı önler)
+            let mut pre_roll: std::collections::VecDeque<Vec<u8>> =
+                std::collections::VecDeque::with_capacity(PRE_ROLL_FRAMES);
+            let mut eof_reached = false;
+
+            for _ in 0..PRE_ROLL_FRAMES {
+                if stopped.load(Ordering::SeqCst) || conn.is_closed() || paused.load(Ordering::SeqCst) {
                     break;
                 }
-
-                if paused.load(Ordering::SeqCst) {
-                    conn.source.clear_buffer();
-                    notify.notified().await;
-                    continue;
-                }
-
                 let mut read_total = 0;
                 while read_total < chunk_bytes_len {
                     match tokio::select! {
@@ -962,7 +964,10 @@ impl VoiceConnection {
                         }
                         res = reader.read(&mut byte_buf[read_total..]) => res
                     } {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            eof_reached = true;
+                            break;
+                        }
                         Ok(n) => read_total += n,
                         Err(e) => {
                             final_res = Err(format!("PCM okuma hatası: {e}"));
@@ -970,20 +975,83 @@ impl VoiceConnection {
                         }
                     }
                 }
-
-                if stopped.load(Ordering::SeqCst) || conn.is_closed() {
+                if final_res.is_err() || stopped.load(Ordering::SeqCst) || conn.is_closed() {
                     break;
                 }
-                if paused.load(Ordering::SeqCst) {
-                    continue;
-                }
-                if final_res.is_err() || read_total == 0 {
+                if read_total == 0 {
+                    eof_reached = true;
                     break;
                 }
-
-                // Eksik çerçeveyi 0 ile doldur ki kanal hizalaması bozulmasın
                 if read_total < chunk_bytes_len {
                     byte_buf[read_total..].fill(0);
+                }
+                pre_roll.push_back(byte_buf.clone());
+                if eof_reached {
+                    break;
+                }
+            }
+
+            let mut fade_in_frame: usize = 0;
+
+            loop {
+                if stopped.load(Ordering::SeqCst) || conn.is_closed() || final_res.is_err() {
+                    break;
+                }
+
+                if paused.load(Ordering::SeqCst) {
+                    conn.source.clear_buffer();
+                    fade_in_frame = 0;
+                    notify.notified().await;
+                    continue;
+                }
+
+                let has_frame = if let Some(cached) = pre_roll.pop_front() {
+                    byte_buf.copy_from_slice(&cached);
+                    true
+                } else if eof_reached {
+                    false
+                } else {
+                    let mut read_total = 0;
+                    while read_total < chunk_bytes_len {
+                        match tokio::select! {
+                            biased;
+                            _ = notify.notified() => {
+                                if stopped.load(Ordering::SeqCst) || paused.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            res = reader.read(&mut byte_buf[read_total..]) => res
+                        } {
+                            Ok(0) => {
+                                eof_reached = true;
+                                break;
+                            }
+                            Ok(n) => read_total += n,
+                            Err(e) => {
+                                final_res = Err(format!("PCM okuma hatası: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    if stopped.load(Ordering::SeqCst) || conn.is_closed() {
+                        break;
+                    }
+                    if paused.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if final_res.is_err() || read_total == 0 {
+                        false
+                    } else {
+                        if read_total < chunk_bytes_len {
+                            byte_buf[read_total..].fill(0);
+                        }
+                        true
+                    }
+                };
+
+                if !has_frame {
+                    break;
                 }
 
                 i16_buf.clear();
@@ -994,6 +1062,22 @@ impl VoiceConnection {
                 let vol = f32::from_bits(conn.volume_bits.load(Ordering::Relaxed));
                 let headroom = f32::from_bits(conn.headroom_bits.load(Ordering::Relaxed));
                 scale_pcm_i16(&i16_buf, vol, headroom, &mut scaled_buf);
+
+                // İlk 40 ms (2 kare) boyunca yumuşak fade-in uygula
+                if fade_in_frame < FADE_IN_FRAMES {
+                    let total_ramp_steps = (FADE_IN_FRAMES * frame_samples_per_ch).max(1) as f32;
+                    let base_step = fade_in_frame * frame_samples_per_ch;
+                    for s_idx in 0..frame_samples_per_ch {
+                        let gain = ((base_step + s_idx + 1) as f32 / total_ramp_steps).min(1.0);
+                        for ch in 0..channels {
+                            let idx = s_idx * channels + ch;
+                            if let Some(sample) = scaled_buf.get_mut(idx) {
+                                *sample = (*sample as f32 * gain).round() as i16;
+                            }
+                        }
+                    }
+                    fade_in_frame += 1;
+                }
 
                 let frame = AudioFrame {
                     data: Cow::Borrowed(&scaled_buf),
