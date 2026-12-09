@@ -44,6 +44,11 @@ impl Context {
         self
     }
 
+    /// Son ölçülen WebSocket Gateway Heartbeat gecikmesini (ms) döndürür.
+    pub fn ws_ping_ms(&self) -> Option<u64> {
+        self.shard_sender.as_ref().and_then(|s| s.latency_ms())
+    }
+
     pub(crate) fn notify_voice_ready(&self, ready: &ReadyEvent) {
         if let Some(ref vm) = self.voice_manager {
             vm.handle_ready(ready);

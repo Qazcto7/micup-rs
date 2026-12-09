@@ -7,8 +7,9 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -125,9 +126,20 @@ pub enum ShardCommand {
 #[derive(Clone)]
 pub struct ShardSender {
     tx: mpsc::UnboundedSender<ShardCommand>,
+    latency_ms: Arc<AtomicI64>,
 }
 
 impl ShardSender {
+    /// Son ölçülen WebSocket Gateway Heartbeat gecikmesini (ms) döndürür.
+    /// İlk Heartbeat ACK henüz alınmadıysa `None` döner.
+    pub fn latency_ms(&self) -> Option<u64> {
+        let v = self.latency_ms.load(Ordering::Relaxed);
+        if v >= 0 {
+            Some(v as u64)
+        } else {
+            None
+        }
+    }
     /// Doğrudan bir `GatewayVoiceState` (`Opcode 4`) gönderir.
     pub fn send_voice_state(&self, voice_state: GatewayVoiceState) -> Result<(), MicupError> {
         self.tx
@@ -287,6 +299,7 @@ pub struct Shard {
     shard_info: Option<(u32, u32)>,
     cmd_tx: mpsc::UnboundedSender<ShardCommand>,
     cmd_rx: Arc<Mutex<mpsc::UnboundedReceiver<ShardCommand>>>,
+    latency_ms: Arc<AtomicI64>,
 }
 
 impl Shard {
@@ -304,6 +317,7 @@ impl Shard {
             shard_info: None,
             cmd_tx,
             cmd_rx: Arc::new(Mutex::new(cmd_rx)),
+            latency_ms: Arc::new(AtomicI64::new(-1)),
         }
     }
 
@@ -311,6 +325,17 @@ impl Shard {
     pub fn sender(&self) -> ShardSender {
         ShardSender {
             tx: self.cmd_tx.clone(),
+            latency_ms: Arc::clone(&self.latency_ms),
+        }
+    }
+
+    /// Son ölçülen WebSocket Gateway Heartbeat gecikmesini (ms) döndürür.
+    pub fn latency_ms(&self) -> Option<u64> {
+        let v = self.latency_ms.load(Ordering::Relaxed);
+        if v >= 0 {
+            Some(v as u64)
+        } else {
+            None
         }
     }
 
@@ -504,6 +529,7 @@ impl Shard {
             let mut cmd_rx = self.cmd_rx.lock().await;
             let mut should_shutdown = false;
             let mut fatal_error: Option<MicupError> = None;
+            let mut last_heartbeat_sent: Option<Instant> = None;
 
             loop {
                 tokio::select! {
@@ -517,6 +543,7 @@ impl Shard {
                             "d": last_seq
                         });
                         heartbeat_acked = false;
+                        last_heartbeat_sent = Some(Instant::now());
                         if let Err(e) = write.send(Message::Text(heartbeat.to_string())).await {
                             warn!(error = %e, "Kalp atışı gönderilemedi");
                             break;
@@ -635,6 +662,7 @@ impl Shard {
                                         }
                                         1 => {
                                             let hb = serde_json::json!({ "op": 1, "d": last_seq });
+                                            last_heartbeat_sent = Some(Instant::now());
                                             let _ = write.send(Message::Text(hb.to_string())).await;
                                         }
                                         7 => {
@@ -652,7 +680,13 @@ impl Shard {
                                         }
                                         11 => {
                                             heartbeat_acked = true;
-                                            debug!("Heartbeat ACK alındı");
+                                            if let Some(sent) = last_heartbeat_sent.take() {
+                                                let rtt = sent.elapsed().as_millis() as i64;
+                                                self.latency_ms.store(rtt, Ordering::Relaxed);
+                                                debug!(latency_ms = rtt, "Heartbeat ACK alındı");
+                                            } else {
+                                                debug!("Heartbeat ACK alındı");
+                                            }
                                         }
                                         12 => {
                                             if let Some(data) = p.d {

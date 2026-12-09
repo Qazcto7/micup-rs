@@ -214,6 +214,9 @@ pub struct FfmpegPlayOptions {
     pub input_args: Vec<String>,
     /// Akış bittiğinde sonuna eklenecek sessiz kuyruk çerçevesi sayısı (varsayılan: 5 çerçeve = 100 ms).
     pub silence_tail_frames: Option<usize>,
+    /// Yeni akışı başlatmadan önce mevcut `NativeAudioSource` tamponunun akması için beklenecek süre (ms).
+    /// Kesintisiz (gapless) parça / loop geçişlerinde son ~150-200 ms sesin kesilmesini önler (varsayılan: 0).
+    pub drain_ms_before_replace: u64,
 }
 
 /// `NativeAudioSource` kısıtı gereği tampon süresini 10'un katına yuvarlar.
@@ -389,6 +392,8 @@ pub struct VoiceConnection {
     connection_id: Arc<StdMutex<Option<String>>>,
     endpoint: String,
     room: Arc<Room>,
+    migrated_room: AsyncMutex<Option<(String, Arc<Room>)>>,
+    join_options: VoiceJoinOptions,
     source: NativeAudioSource,
     track: LocalAudioTrack,
     publication_sid: AsyncMutex<Option<livekit::id::TrackSid>>,
@@ -478,12 +483,15 @@ impl VoiceConnection {
         };
 
         let room_arc = Arc::new(room);
+        let headroom = options.headroom.clamp(0.0, 2.0);
         let conn = Arc::new(Self {
             guild_id,
             channel_id,
             connection_id: Arc::new(StdMutex::new(conn_id)),
             endpoint,
             room: room_arc,
+            migrated_room: AsyncMutex::new(None),
+            join_options: options,
             source,
             track,
             publication_sid: AsyncMutex::new(Some(pub_sid)),
@@ -492,7 +500,7 @@ impl VoiceConnection {
             sample_rate,
             num_channels,
             volume_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
-            headroom_bits: Arc::new(AtomicU32::new(options.headroom.clamp(0.0, 2.0).to_bits())),
+            headroom_bits: Arc::new(AtomicU32::new(headroom.to_bits())),
             active_playback: AsyncMutex::new(None),
             closed: AtomicBool::new(false),
             event_task: AsyncMutex::new(None),
@@ -500,6 +508,92 @@ impl VoiceConnection {
 
         conn.spawn_event_monitor(events).await;
         Ok(conn)
+    }
+
+    /// Yeni bir `VOICE_SERVER_UPDATE` geldiğinde (ör. LiveKit SFU sunucu taşınması veya kopma)
+    /// yeni LiveKit odasına bağlanır ve mevcut `LocalAudioTrack` (aynı `NativeAudioSource`)
+    /// yayınını aktif ses akışını kesmeden yeni odaya taşır.
+    pub async fn migrate_to_server_update(
+        &self,
+        update: &VoiceServerUpdate,
+    ) -> Result<(), MicupError> {
+        if self.is_closed() {
+            return Err(MicupError::Voice("Ses bağlantısı kapatılmış".to_string()));
+        }
+        let new_endpoint = normalize_livekit_url(update.endpoint());
+        if new_endpoint.is_empty() || update.token().trim().is_empty() {
+            return Err(MicupError::Voice(
+                "Taşınma VoiceServerUpdate geçerli endpoint veya token içermiyor".to_string(),
+            ));
+        }
+
+        let mut room_opts = RoomOptions::default();
+        room_opts.auto_subscribe = self.join_options.auto_subscribe;
+
+        let (new_room, new_events) = Room::connect(&new_endpoint, update.token(), room_opts)
+            .await
+            .map_err(|e| {
+                MicupError::Voice(format!("LiveKit taşınma bağlantısı kurulamadı: {e}"))
+            })?;
+
+        let publish_opts = TrackPublishOptions {
+            source: match self.join_options.track_source {
+                VoiceTrackSource::Microphone => TrackSource::Microphone,
+                VoiceTrackSource::ScreenShareAudio => TrackSource::ScreenshareAudio,
+                VoiceTrackSource::Unknown => TrackSource::Unknown,
+            },
+            audio_encoding: self
+                .join_options
+                .max_bitrate
+                .map(|bitrate| AudioEncoding { max_bitrate: bitrate }),
+            dtx: self.join_options.dtx,
+            red: self.join_options.red,
+            ..Default::default()
+        };
+
+        let pub_info = new_room
+            .local_participant()
+            .publish_track(LocalTrack::Audio(self.track.clone()), publish_opts)
+            .await
+            .map_err(|e| {
+                MicupError::Voice(format!("LiveKit taşınma track yayını başarısız: {e}"))
+            })?;
+        let new_sid = pub_info.sid();
+
+        // Eski odadaki yayını ve bağlantıyı temizle
+        let old_sid = self.publication_sid.lock().await.replace(new_sid.clone());
+        let old_room = {
+            let mut guard = self.migrated_room.lock().await;
+            let prev = guard
+                .as_ref()
+                .map(|(_, r)| Arc::clone(r))
+                .unwrap_or_else(|| Arc::clone(&self.room));
+            *guard = Some((new_endpoint.clone(), Arc::new(new_room)));
+            prev
+        };
+        if let Some(sid) = old_sid {
+            let _ = old_room.local_participant().unpublish_track(&sid).await;
+        }
+        let _ = old_room.close().await;
+
+        if !update.connection_id.is_empty() {
+            if let Ok(mut cid_guard) = self.connection_id.lock() {
+                *cid_guard = Some(update.connection_id.clone());
+            }
+        }
+        if let Some(old_task) = self.event_task.lock().await.take() {
+            old_task.abort();
+        }
+        self.spawn_event_monitor(new_events).await;
+
+        info!(
+            guild_id = self.guild_id,
+            channel_id = self.channel_id,
+            endpoint = %new_endpoint,
+            track_sid = %new_sid,
+            "LiveKit ses oturumu yeni sunucuya kesintisiz taşındı"
+        );
+        Ok(())
     }
 
     async fn spawn_event_monitor(&self, mut events: mpsc::UnboundedReceiver<RoomEvent>) {
@@ -688,6 +782,21 @@ impl VoiceConnection {
             return Err(MicupError::Voice("Ses bağlantısı kapatılmış".to_string()));
         }
 
+        if options.drain_ms_before_replace > 0 {
+            let has_running = self
+                .active_playback
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|h| !h.is_stopped());
+            if !has_running {
+                tokio::time::sleep(Duration::from_millis(
+                    options.drain_ms_before_replace.min(500),
+                ))
+                .await;
+            }
+        }
+
         self.stop_playback().await;
 
         let mut cmd = Command::new("ffmpeg");
@@ -740,11 +849,13 @@ impl VoiceConnection {
         let stdout = child.stdout.take().ok_or_else(|| {
             MicupError::Voice("ffmpeg stdout akışı alınamadı".to_string())
         })?;
+        let stderr = child.stderr.take();
 
         let handle = self
             .spawn_pcm_pump(
                 stdout,
                 Some(child),
+                stderr,
                 options.initial_volume,
                 options.silence_tail_frames.unwrap_or(5),
             )
@@ -766,13 +877,14 @@ impl VoiceConnection {
             return Err(MicupError::Voice("Ses bağlantısı kapatılmış".to_string()));
         }
         self.stop_playback().await;
-        Ok(self.spawn_pcm_pump(reader, None, initial_volume, 5).await)
+        Ok(self.spawn_pcm_pump(reader, None, None, initial_volume, 5).await)
     }
 
     async fn spawn_pcm_pump<R>(
         self: &Arc<Self>,
         mut reader: R,
         mut child: Option<tokio::process::Child>,
+        stderr: Option<tokio::process::ChildStderr>,
         initial_volume: Option<f32>,
         silence_tail_frames: usize,
     ) -> PlaybackHandle
@@ -799,6 +911,23 @@ impl VoiceConnection {
         };
 
         *self.active_playback.lock().await = Some(handle.clone());
+
+        let stderr_task = stderr.map(|mut err_pipe| {
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(512);
+                let mut tmp = [0u8; 512];
+                while buf.len() < 2048 {
+                    match err_pipe.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let take = n.min(2048 - buf.len());
+                            buf.extend_from_slice(&tmp[..take]);
+                        }
+                    }
+                }
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
 
         let conn = Arc::clone(self);
         tokio::spawn(async move {
@@ -897,9 +1026,46 @@ impl VoiceConnection {
                 }
             }
 
+            let was_stopped = stopped.load(Ordering::SeqCst) || conn.is_closed();
+            let mut exit_status = None;
             if let Some(mut c) = child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
+                if was_stopped {
+                    let _ = c.kill().await;
+                    let _ = c.wait().await;
+                } else {
+                    match tokio::time::timeout(Duration::from_millis(500), c.wait()).await {
+                        Ok(Ok(st)) => exit_status = Some(st),
+                        _ => {
+                            let _ = c.kill().await;
+                            let _ = c.wait().await;
+                        }
+                    }
+                }
+            }
+
+            if !was_stopped {
+                if let Some(task) = stderr_task {
+                    if let Ok(Ok(err_txt)) =
+                        tokio::time::timeout(Duration::from_millis(250), task).await
+                    {
+                        let failed_status = exit_status.is_some_and(|st| !st.success());
+                        let total_played = played_ms.load(Ordering::Relaxed);
+                        if !err_txt.is_empty() && (failed_status || total_played == 0) {
+                            warn!(
+                                guild_id = conn.guild_id,
+                                channel_id = conn.channel_id,
+                                played_ms = total_played,
+                                stderr = %err_txt,
+                                "FFmpeg hata çıktısı"
+                            );
+                            if final_res.is_ok() {
+                                final_res = Err(format!("FFmpeg hatası: {err_txt}"));
+                            }
+                        }
+                    }
+                }
+            } else if let Some(task) = stderr_task {
+                task.abort();
             }
 
             let _ = done_tx.send(Some(final_res));
@@ -916,10 +1082,20 @@ impl VoiceConnection {
 
         self.stop_playback().await;
 
+        let active_room = self
+            .migrated_room
+            .lock()
+            .await
+            .as_ref()
+            .map(|(_, r)| Arc::clone(r))
+            .unwrap_or_else(|| Arc::clone(&self.room));
         if let Some(sid) = self.publication_sid.lock().await.take() {
-            let _ = self.room.local_participant().unpublish_track(&sid).await;
+            let _ = active_room.local_participant().unpublish_track(&sid).await;
         }
-        let _ = self.room.close().await;
+        let _ = active_room.close().await;
+        if !Arc::ptr_eq(&active_room, &self.room) {
+            let _ = self.room.close().await;
+        }
 
         if let Some(task) = self.event_task.lock().await.take() {
             task.abort();
@@ -1056,6 +1232,61 @@ impl VoiceManager {
                 return;
             }
             idx += 1;
+        }
+
+        // Bekleyen yeni katılım yoksa, aktif bir ses oturumu için sunucu taşınması / yeniden bağlanma kontrol et
+        #[cfg(feature = "voice")]
+        {
+            let new_ep = normalize_livekit_url(vsu.endpoint());
+            if new_ep.is_empty() || vsu.token().trim().is_empty() {
+                return;
+            }
+            let target_conn = g.connections.iter().find_map(|(k, c)| {
+                if c.is_closed() {
+                    return None;
+                }
+                let ch_match = vsu.channel_id.get() != 0 && k.channel_id == vsu.channel_id.get();
+                let guild_jwt_match = vsu.guild_id.map(|id| id.get()) == Some(k.guild_id)
+                    && jwt_room_matches(vsu.token(), k.guild_id, k.channel_id);
+                let cid_match = !vsu.connection_id.is_empty()
+                    && c.connection_id().as_deref() == Some(vsu.connection_id.as_str());
+                if ch_match || guild_jwt_match || cid_match {
+                    Some(Arc::clone(c))
+                } else {
+                    None
+                }
+            });
+            drop(g);
+
+            if let Some(conn) = target_conn {
+                let vsu_owned = vsu.clone();
+                tokio::spawn(async move {
+                    let cur_ep = conn
+                        .migrated_room
+                        .lock()
+                        .await
+                        .as_ref()
+                        .map(|(ep, _)| ep.clone())
+                        .unwrap_or_else(|| conn.endpoint.clone());
+                    let cur_state = conn
+                        .migrated_room
+                        .lock()
+                        .await
+                        .as_ref()
+                        .map(|(_, r)| r.connection_state())
+                        .unwrap_or_else(|| conn.room.connection_state());
+                    if cur_ep != new_ep || cur_state == ConnectionState::Disconnected {
+                        if let Err(err) = conn.migrate_to_server_update(&vsu_owned).await {
+                            warn!(
+                                guild_id = conn.guild_id,
+                                channel_id = conn.channel_id,
+                                error = %err,
+                                "VOICE_SERVER_UPDATE otomatik ses kurtarma başarısız"
+                            );
+                        }
+                    }
+                });
+            }
         }
     }
 

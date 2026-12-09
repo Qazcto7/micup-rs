@@ -41,6 +41,33 @@ where
     Ok(opt.unwrap_or_default())
 }
 
+/// Dizi içindeki tekil bir hatalı/şeması değişmiş öğeyi atlayıp geçerli öğeleri koruyan hoşgörülü deserializer.
+/// Micup/Fluxer API'si tek bir alt alanda şema değiştirse bile tüm `GUILD_CREATE` olayının düşmesini önler.
+pub fn deserialize_lossy_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let opt: Option<Vec<serde_json::Value>> = Option::deserialize(deserializer)?;
+    let Some(items) = opt else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match serde_json::from_value::<T>(item) {
+            Ok(val) => out.push(val),
+            Err(err) => {
+                tracing::warn!(
+                    target_type = std::any::type_name::<T>(),
+                    error = %err,
+                    "Hoşgörülü ayrıştırma: geçersiz dizi öğesi atlandı"
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Micup / Fluxer ağ geçidi bot oturum bilgisi (`GET /gateway/bot`).
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct GatewayBotInfo {
@@ -424,19 +451,19 @@ pub struct Guild {
     pub explicit_content_filter: Option<u64>,
     #[serde(default)]
     pub default_message_notifications: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     pub roles: Vec<Role>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     pub emojis: Vec<Emoji>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     pub stickers: Vec<Sticker>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     pub channels: Vec<Channel>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     pub members: Vec<Member>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     pub voice_states: Vec<crate::events::VoiceState>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     pub features: Vec<String>,
     #[serde(default)]
     pub preferred_locale: Option<String>,
@@ -581,5 +608,28 @@ mod tests {
 
         assert_eq!(constants::channel_type::GUILD_LINK, 998);
         assert_eq!(constants::channel_type::DM_PERSONAL_NOTES, 999);
+    }
+
+    #[test]
+    fn test_guild_lossy_vec_skips_corrupted_items() {
+        let raw = r#"{
+            "id": "123456",
+            "name": "Test Guild",
+            "stickers": [
+                {"id": "1", "name": "ok_sticker", "tags": "✨"},
+                "corrupted_non_object_entry",
+                {"id": "2", "name": "also_ok", "tags": ["a", "b"]}
+            ],
+            "roles": [
+                {"id": "10", "name": "Admin"},
+                12345
+            ],
+            "features": ["COMMUNITY", 999, "NEWS"]
+        }"#;
+        let g: Guild = serde_json::from_str(raw).expect("lossy Guild parse should succeed");
+        assert_eq!(g.id.get(), 123456);
+        assert_eq!(g.stickers.len(), 2);
+        assert_eq!(g.roles.len(), 1);
+        assert_eq!(g.features, vec!["COMMUNITY".to_string(), "NEWS".to_string()]);
     }
 }

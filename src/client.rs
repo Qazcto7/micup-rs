@@ -2,7 +2,9 @@ use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, RETRY_AFTER, USER_AGENT};
 use serde::Serialize;
 use serde_json::Value;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::commands::{Command, CreateCommand};
 use crate::components::Component;
@@ -42,6 +44,7 @@ pub struct Client {
     http: reqwest::Client,
     base_url: String,
     max_retries: u32,
+    rate_limits: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl Client {
@@ -68,6 +71,7 @@ impl Client {
             http,
             base_url: API_BASE.to_string(),
             max_retries: 3,
+            rate_limits: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1812,13 +1816,121 @@ impl Client {
         Duration::from_secs(1)
     }
 
+    /// İstek yöntemine ve URL yoluna göre proaktif hız sınırı (bucket) anahtarı üretir.
+    /// Discord/Fluxer kuralına uygun olarak `channels/{id}`, `guilds/{id}`, `webhooks/{id}`
+    /// ana kaynak kimliklerini korur, diğer sayısal segmentleri `:id` olarak gruplar.
+    pub(crate) fn rate_limit_bucket(method: &str, url: &str) -> String {
+        let path_part = url
+            .split('?')
+            .next()
+            .unwrap_or(url)
+            .split("://")
+            .nth(1)
+            .and_then(|s| s.find('/').map(|idx| &s[idx..]))
+            .unwrap_or(url);
+        let mut out = String::with_capacity(method.len() + path_part.len() + 2);
+        out.push_str(method);
+        out.push(':');
+        let mut prev_seg = "";
+        for seg in path_part.split('/').filter(|s| !s.is_empty()) {
+            out.push('/');
+            let is_numeric = !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
+            let is_major_parent = matches!(prev_seg, "channels" | "guilds" | "webhooks");
+            if is_numeric && !is_major_parent {
+                out.push_str(":id");
+            } else {
+                out.push_str(seg);
+            }
+            prev_seg = seg;
+        }
+        out
+    }
+
+    fn record_rate_limit_headers(&self, bucket: Option<&str>, resp: &reqwest::Response) {
+        let headers = resp.headers();
+        let remaining = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if remaining != Some(0) {
+            return;
+        }
+        let reset_after = headers
+            .get("x-ratelimit-reset-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|secs| Duration::from_millis((secs.min(60.0) * 1000.0).ceil() as u64));
+        let Some(wait) = reset_after else {
+            return;
+        };
+        let is_global = headers
+            .get("x-ratelimit-global")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let key = if is_global {
+            "__global__".to_string()
+        } else if let Some(b) = bucket {
+            b.to_string()
+        } else {
+            return;
+        };
+        if let Ok(mut map) = self.rate_limits.lock() {
+            let now = Instant::now();
+            if map.len() > 256 {
+                map.retain(|_, until| *until > now);
+            }
+            map.insert(key, now + wait);
+        }
+    }
+
+    async fn wait_for_proactive_rate_limit(&self, bucket: Option<&str>) {
+        let wait = {
+            let Ok(mut map) = self.rate_limits.lock() else {
+                return;
+            };
+            let now = Instant::now();
+            let mut max_until: Option<Instant> = None;
+            for k in [Some("__global__"), bucket].into_iter().flatten() {
+                if let Some(&until) = map.get(k) {
+                    if until > now {
+                        max_until = Some(match max_until {
+                            Some(cur) if cur > until => cur,
+                            _ => until,
+                        });
+                    } else {
+                        map.remove(k);
+                    }
+                }
+            }
+            max_until.map(|u| u.saturating_duration_since(now).min(Duration::from_secs(30)))
+        };
+        if let Some(d) = wait {
+            if !d.is_zero() {
+                tracing::debug!(
+                    bucket = ?bucket,
+                    wait_ms = d.as_millis(),
+                    "Proaktif hız sınırı beklemesi (X-RateLimit-Remaining: 0)"
+                );
+                tokio::time::sleep(d).await;
+            }
+        }
+    }
+
     async fn execute_with_retry<F>(&self, make_req: F) -> Result<reqwest::Response, MicupError>
     where
         F: Fn() -> reqwest::RequestBuilder,
     {
+        let bucket = make_req()
+            .try_clone()
+            .and_then(|b| b.build().ok())
+            .map(|r| Self::rate_limit_bucket(r.method().as_str(), r.url().as_str()));
+
         let mut retries = 0;
         loop {
+            self.wait_for_proactive_rate_limit(bucket.as_deref()).await;
             let resp = make_req().send().await?;
+            self.record_rate_limit_headers(bucket.as_deref(), &resp);
             let status = resp.status();
             if status.as_u16() == 429 {
                 if retries < self.max_retries {
@@ -2067,5 +2179,60 @@ mod tests {
             .unwrap();
         assert_eq!(sticker.id.get(), 888);
         assert_eq!(sticker.name, "parti");
+    }
+
+    #[tokio::test]
+    async fn test_proactive_rate_limit_bucket_and_wait() {
+        assert_eq!(
+            Client::rate_limit_bucket(
+                "PATCH",
+                "https://micup.gg/api/v10/channels/12345/messages/999888?foo=1"
+            ),
+            "PATCH:/api/v10/channels/12345/messages/:id"
+        );
+        assert_eq!(
+            Client::rate_limit_bucket(
+                "DELETE",
+                "https://micup.gg/api/v10/guilds/777/members/555"
+            ),
+            "DELETE:/api/v10/guilds/777/members/:id"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for i in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"id":"1","username":"bot"}"#;
+                    let extra = if i == 0 {
+                        "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset-After: 0.08\r\n"
+                    } else {
+                        "X-RateLimit-Remaining: 4\r\n"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let mut client = Client::new("test_token").unwrap();
+        client.base_url = format!("http://127.0.0.1:{port}");
+
+        let _ = client.current_user().await.unwrap();
+        let t0 = Instant::now();
+        let _ = client.current_user().await.unwrap();
+        assert!(
+            t0.elapsed() >= Duration::from_millis(65),
+            "Proaktif rate-limit beklemesi tetiklenmedi: {:?}",
+            t0.elapsed()
+        );
     }
 }
