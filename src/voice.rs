@@ -385,6 +385,17 @@ impl PlaybackHandle {
     }
 }
 
+/// Arka planda ön-ısıtılmış (ilk PCM kareleri çözülmüş) FFmpeg akışı.
+/// `Drop` edildiğinde alt FFmpeg süreci `kill_on_drop(true)` sayesinde otomatik sonlanır.
+#[cfg(feature = "voice")]
+pub struct PrewarmedFfmpeg {
+    child: tokio::process::Child,
+    reader: tokio::io::BufReader<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    pre_roll: std::collections::VecDeque<Vec<u8>>,
+    eof_reached: bool,
+}
+
 /// Tekil bir Micup ses kanalı + LiveKit oda oturumu.
 #[cfg(feature = "voice")]
 pub struct VoiceConnection {
@@ -771,35 +782,7 @@ impl VoiceConnection {
         self.source.clear_buffer();
     }
 
-    /// FFmpeg ile bir URL veya yerel dosyayı 48 kHz stereo PCM'e dönüştürüp LiveKit odasında çalar.
-    ///
-    /// Önceki aktif oynatma varsa otomatik durdurulur.
-    pub async fn play_ffmpeg(
-        self: &Arc<Self>,
-        input: &str,
-        options: FfmpegPlayOptions,
-    ) -> Result<PlaybackHandle, MicupError> {
-        if self.is_closed() {
-            return Err(MicupError::Voice("Ses bağlantısı kapatılmış".to_string()));
-        }
-
-        if options.drain_ms_before_replace > 0 {
-            let has_running = self
-                .active_playback
-                .lock()
-                .await
-                .as_ref()
-                .is_some_and(|h| !h.is_stopped());
-            if !has_running {
-                tokio::time::sleep(Duration::from_millis(
-                    options.drain_ms_before_replace.min(500),
-                ))
-                .await;
-            }
-        }
-
-        self.stop_playback().await;
-
+    fn build_ffmpeg_command(&self, input: &str, options: &FfmpegPlayOptions) -> Command {
         let mut cmd = Command::new("ffmpeg");
         cmd.kill_on_drop(true);
         cmd.arg("-hide_banner").arg("-loglevel").arg("error");
@@ -841,7 +824,144 @@ impl VoiceConnection {
         ]);
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
+        cmd
+    }
 
+    /// Sıradaki parça için FFmpeg sürecini arka planda başlatıp ilk ~300 ms (15 kare) PCM'i önden çözer.
+    /// Mevcut oynatmayı etkilemez; `play_prewarmed_ffmpeg` ile ~0 ms boşlukla (gapless) devreye alınır.
+    pub async fn prewarm_ffmpeg(
+        &self,
+        input: &str,
+        options: &FfmpegPlayOptions,
+    ) -> Result<PrewarmedFfmpeg, MicupError> {
+        if self.is_closed() {
+            return Err(MicupError::Voice("Ses bağlantısı kapatılmış".to_string()));
+        }
+        let mut cmd = self.build_ffmpeg_command(input, options);
+        let mut child = cmd.spawn().map_err(|e| {
+            MicupError::Voice(format!(
+                "ön-ısıtma ffmpeg başlatılamadı: {e}"
+            ))
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            MicupError::Voice("ön-ısıtma ffmpeg stdout akışı alınamadı".to_string())
+        })?;
+        let stderr = child.stderr.take();
+        let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, stdout);
+
+        let channels = self.num_channels as usize;
+        let frame_samples_per_ch = (self.sample_rate / 50).max(1) as usize;
+        let chunk_bytes_len = frame_samples_per_ch * channels * 2;
+        let mut byte_buf = vec![0u8; chunk_bytes_len];
+        const PREWARM_FRAMES: usize = 15; // 300 ms hazır PCM
+        let mut pre_roll = std::collections::VecDeque::with_capacity(PREWARM_FRAMES);
+        let mut eof_reached = false;
+
+        let read_fut = async {
+            for _ in 0..PREWARM_FRAMES {
+                let mut read_total = 0;
+                while read_total < chunk_bytes_len {
+                    match reader.read(&mut byte_buf[read_total..]).await {
+                        Ok(0) => {
+                            eof_reached = true;
+                            break;
+                        }
+                        Ok(n) => read_total += n,
+                        Err(e) => return Err(MicupError::Voice(format!("Ön-ısıtma PCM okuma hatası: {e}"))),
+                    }
+                }
+                if read_total == 0 {
+                    eof_reached = true;
+                    break;
+                }
+                if read_total < chunk_bytes_len {
+                    byte_buf[read_total..].fill(0);
+                }
+                pre_roll.push_back(byte_buf.clone());
+                if eof_reached {
+                    break;
+                }
+            }
+            Ok::<(), MicupError>(())
+        };
+
+        match tokio::time::timeout(Duration::from_secs(6), read_fut).await {
+            Ok(Ok(())) if !pre_roll.is_empty() => Ok(PrewarmedFfmpeg {
+                child,
+                reader,
+                stderr,
+                pre_roll,
+                eof_reached,
+            }),
+            Ok(Ok(())) => Err(MicupError::Voice("Ön-ısıtma akışı boş döndü".to_string())),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(MicupError::Voice("Ön-ısıtma zaman aşımına uğradı".to_string())),
+        }
+    }
+
+    /// Önceden `prewarm_ffmpeg` ile hazırlanmış akışı anında başlatır.
+    /// `gapless == true` olduğunda LiveKit ses tamponunu silmeden (`clear_buffer` çağırmadan)
+    /// doğrudan önceki parçanın son karesinin arkasına ekler.
+    pub async fn play_prewarmed_ffmpeg(
+        self: &Arc<Self>,
+        prewarmed: PrewarmedFfmpeg,
+        initial_volume: Option<f32>,
+        silence_tail_frames: usize,
+        gapless: bool,
+    ) -> Result<PlaybackHandle, MicupError> {
+        if self.is_closed() {
+            return Err(MicupError::Voice("Ses bağlantısı kapatılmış".to_string()));
+        }
+        if gapless {
+            if let Some(existing) = self.active_playback.lock().await.take() {
+                existing.stop();
+            }
+        } else {
+            self.stop_playback().await;
+        }
+        let handle = self
+            .spawn_pcm_pump(
+                prewarmed.reader,
+                Some(prewarmed.child),
+                prewarmed.stderr,
+                initial_volume,
+                silence_tail_frames,
+                Some((prewarmed.pre_roll, prewarmed.eof_reached)),
+            )
+            .await;
+        Ok(handle)
+    }
+
+    /// FFmpeg ile bir URL veya yerel dosyayı 48 kHz stereo PCM'e dönüştürüp LiveKit odasında çalar.
+    ///
+    /// Önceki aktif oynatma varsa otomatik durdurulur.
+    pub async fn play_ffmpeg(
+        self: &Arc<Self>,
+        input: &str,
+        options: FfmpegPlayOptions,
+    ) -> Result<PlaybackHandle, MicupError> {
+        if self.is_closed() {
+            return Err(MicupError::Voice("Ses bağlantısı kapatılmış".to_string()));
+        }
+
+        if options.drain_ms_before_replace > 0 {
+            let has_running = self
+                .active_playback
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|h| !h.is_stopped());
+            if !has_running {
+                tokio::time::sleep(Duration::from_millis(
+                    options.drain_ms_before_replace.min(500),
+                ))
+                .await;
+            }
+        }
+
+        self.stop_playback().await;
+
+        let mut cmd = self.build_ffmpeg_command(input, &options);
         let mut child = cmd.spawn().map_err(|e| {
             MicupError::Voice(format!(
                 "ffmpeg başlatılamadı (sistemde kurulu mu?): {e}"
@@ -859,6 +979,7 @@ impl VoiceConnection {
                 stderr,
                 options.initial_volume,
                 options.silence_tail_frames.unwrap_or(5),
+                None,
             )
             .await;
 
@@ -878,7 +999,9 @@ impl VoiceConnection {
             return Err(MicupError::Voice("Ses bağlantısı kapatılmış".to_string()));
         }
         self.stop_playback().await;
-        Ok(self.spawn_pcm_pump(reader, None, None, initial_volume, 5).await)
+        Ok(self
+            .spawn_pcm_pump(reader, None, None, initial_volume, 5, None)
+            .await)
     }
 
     async fn spawn_pcm_pump<R>(
@@ -888,6 +1011,7 @@ impl VoiceConnection {
         stderr: Option<tokio::process::ChildStderr>,
         initial_volume: Option<f32>,
         silence_tail_frames: usize,
+        pre_loaded: Option<(std::collections::VecDeque<Vec<u8>>, bool)>,
     ) -> PlaybackHandle
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -942,52 +1066,59 @@ impl VoiceConnection {
             let mut final_res: Result<(), String> = Ok(());
 
             // Başlangıç jitter/kesilmelerini önlemek için ilk 5 kareyi (100 ms) önden tamponla
+            // (prewarm_ffmpeg ile önceden doldurulmuşsa doğrudan hazır tamponu kullan)
             const PRE_ROLL_FRAMES: usize = 5;
             const FADE_IN_FRAMES: usize = 2; // 40 ms yumuşak başlangıç (tıklama/cızırtı önler)
-            let mut pre_roll: std::collections::VecDeque<Vec<u8>> =
-                std::collections::VecDeque::with_capacity(PRE_ROLL_FRAMES);
-            let mut eof_reached = false;
+            let (mut pre_roll, mut eof_reached) = match pre_loaded {
+                Some((buf, eof)) => (buf, eof),
+                None => (
+                    std::collections::VecDeque::with_capacity(PRE_ROLL_FRAMES),
+                    false,
+                ),
+            };
 
-            for _ in 0..PRE_ROLL_FRAMES {
-                if stopped.load(Ordering::SeqCst) || conn.is_closed() || paused.load(Ordering::SeqCst) {
-                    break;
-                }
-                let mut read_total = 0;
-                while read_total < chunk_bytes_len {
-                    match tokio::select! {
-                        biased;
-                        _ = notify.notified() => {
-                            if stopped.load(Ordering::SeqCst) || paused.load(Ordering::SeqCst) {
+            if pre_roll.is_empty() && !eof_reached {
+                for _ in 0..PRE_ROLL_FRAMES {
+                    if stopped.load(Ordering::SeqCst) || conn.is_closed() || paused.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut read_total = 0;
+                    while read_total < chunk_bytes_len {
+                        match tokio::select! {
+                            biased;
+                            _ = notify.notified() => {
+                                if stopped.load(Ordering::SeqCst) || paused.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            res = reader.read(&mut byte_buf[read_total..]) => res
+                        } {
+                            Ok(0) => {
+                                eof_reached = true;
                                 break;
                             }
-                            continue;
-                        }
-                        res = reader.read(&mut byte_buf[read_total..]) => res
-                    } {
-                        Ok(0) => {
-                            eof_reached = true;
-                            break;
-                        }
-                        Ok(n) => read_total += n,
-                        Err(e) => {
-                            final_res = Err(format!("PCM okuma hatası: {e}"));
-                            break;
+                            Ok(n) => read_total += n,
+                            Err(e) => {
+                                final_res = Err(format!("PCM okuma hatası: {e}"));
+                                break;
+                            }
                         }
                     }
-                }
-                if final_res.is_err() || stopped.load(Ordering::SeqCst) || conn.is_closed() {
-                    break;
-                }
-                if read_total == 0 {
-                    eof_reached = true;
-                    break;
-                }
-                if read_total < chunk_bytes_len {
-                    byte_buf[read_total..].fill(0);
-                }
-                pre_roll.push_back(byte_buf.clone());
-                if eof_reached {
-                    break;
+                    if final_res.is_err() || stopped.load(Ordering::SeqCst) || conn.is_closed() {
+                        break;
+                    }
+                    if read_total == 0 {
+                        eof_reached = true;
+                        break;
+                    }
+                    if read_total < chunk_bytes_len {
+                        byte_buf[read_total..].fill(0);
+                    }
+                    pre_roll.push_back(byte_buf.clone());
+                    if eof_reached {
+                        break;
+                    }
                 }
             }
 

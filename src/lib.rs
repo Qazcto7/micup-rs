@@ -69,7 +69,7 @@ pub use stage::{
     VoiceRoomStageResponse,
 };
 #[cfg(feature = "voice")]
-pub use voice::VoiceConnection;
+pub use voice::{PrewarmedFfmpeg, VoiceConnection};
 pub use voice::{FfmpegPlayOptions, PlaybackHandle, VoiceJoinOptions, VoiceManager, VoiceSessionKey};
 
 pub mod prelude {
@@ -109,7 +109,7 @@ pub mod prelude {
         VoiceRoomEffect, VoiceRoomSeat, VoiceRoomSeatsResponse, VoiceRoomStage,
     };
     #[cfg(feature = "voice")]
-    pub use crate::voice::VoiceConnection;
+    pub use crate::voice::{PrewarmedFfmpeg, VoiceConnection};
     pub use crate::voice::{FfmpegPlayOptions, PlaybackHandle, VoiceJoinOptions, VoiceManager};
     pub use crate::{action_row, button, embed, select_menu};
 }
